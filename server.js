@@ -17,7 +17,12 @@ async function syncRemote() { // shared channel list: {categories:[{id,name}],ch
 }
 const empty = () => ({ categories: [], channels: [], lines: [], nextId: 1 });
 
+let cache = { at: 0, db: null };
 async function load() {
+  if (cache.db && Date.now() - cache.at < 20000) return JSON.parse(JSON.stringify(cache.db));
+  const d = await load0(); cache = { at: Date.now(), db: d }; return JSON.parse(JSON.stringify(d));
+}
+async function load0() {
   if (SB_URL) {
     const r = await fetch(`${SB_URL}/rest/v1/xpanel_kv?k=eq.db&select=v`, { headers: { apikey: SB_KEY, Authorization: 'Bearer ' + SB_KEY } });
     const j = await r.json(); return (j[0] && j[0].v) || empty();
@@ -25,6 +30,7 @@ async function load() {
   try { return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); } catch { return empty(); }
 }
 async function save(db) {
+  cache = { at: Date.now(), db: JSON.parse(JSON.stringify(db)) };
   if (SB_URL) {
     await fetch(`${SB_URL}/rest/v1/xpanel_kv`, { method: 'POST', headers: { apikey: SB_KEY, Authorization: 'Bearer ' + SB_KEY, 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates' }, body: JSON.stringify({ k: 'db', v: db }) });
   } else fs.writeFileSync(DATA_FILE, JSON.stringify(db, null, 1));
@@ -119,7 +125,7 @@ $('#app').innerHTML=\`<h3>Categories</h3><input id=cn placeholder=name><button o
 <h3>Channels (official stream URLs only)</h3><input id=chn placeholder=name><input id=chu placeholder="stream url (http/https, m3u8)" size=40><input id=chl placeholder="logo url"><select id=chc>\${DB.categories.map(c=>\`<option value=\${c.id}>\${c.name}</option>\`).join('')}</select><button onclick="add('channels',{name:chn.value,url:chu.value,logo:chl.value,category_id:+chc.value||null})">Add</button>
 <table>\${DB.channels.map(c=>\`<tr><td>\${c.id}</td><td>\${c.name}</td><td>\${c.url}</td><td><button onclick="del('channels',\${c.id})">x</button></td></tr>\`).join('')}</table>
 <h3>Lines (subscribers)</h3><input id=lu placeholder="username (auto)"><input id=lp placeholder="password (auto)"><input id=ld placeholder="days (0=never)" size=10><button onclick="add('lines',{username:lu.value,password:lp.value,days:ld.value})">Add line</button>
-<table>\${DB.lines.map(l=>\`<tr><td>\${l.username}</td><td>\${l.password}</td><td>\${l.expires?new Date(l.expires*1000).toLocaleDateString():'never'}</td><td>M3U: \${base}/get.php?username=\${l.username}&password=\${l.password}&type=m3u_plus<br>Xtream: server \${base} user \${l.username} pass \${l.password}</td><td><button onclick="del('lines',\${l.id})">x</button></td></tr>\`).join('')}</table>\`}
+<table>\${DB.lines.map(l=>\`<tr><td>\${l.username}</td><td>\${l.password}</td><td>\${l.expires?new Date(l.expires*1000).toLocaleDateString():'never'}</td><td>Server URL: \${base}<br>Port: \${location.port||(location.protocol=='https:'?443:80)}<br>Username: \${l.username}<br>Password: \${l.password}<br><small>M3U: \${base}/get.php?username=\${l.username}&password=\${l.password}&type=m3u_plus</small></td><td><button onclick="del('lines',\${l.id})">x</button></td></tr>\`).join('')}</table>\`}
 async function add(k,b){const r=await api('POST',k,b);if(r.error)alert(r.error);load()}
 async function del(k,id){await api('DELETE',k+'/'+id);load()}
 </script>`;
