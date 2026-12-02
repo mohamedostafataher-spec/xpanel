@@ -1,0 +1,6 @@
+{
+  "categories": [{ "id": 1, "name": "News" }],
+  "channels": [
+    { "id": 1, "name": "DW English", "url": "https://dwamdstream102.akamaized.net/hls/live/2015525/dwstream102/index.m3u8", "logo": "", "category_id": 1 }
+  ]
+}
