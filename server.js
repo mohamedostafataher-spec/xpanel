@@ -95,7 +95,7 @@ async function handler(req, res) {
       if (req.headers['x-admin-password'] !== ADMIN_PASSWORD) return send(res, 401, { error: 'unauthorized' });
       const body = req.method === 'GET' ? {} : await readBody(req);
       const [, , kind, id] = path.split('/');
-      if (req.method === 'GET' && kind === 'all') return send(res, 200, db);
+      if (req.method === 'GET' && kind === 'all') return send(res, 200, Object.assign({}, db, { managed: !!rem }));
       const coll = { categories: db.categories, channels: db.channels, lines: db.lines }[kind];
       if (!coll) return send(res, 404, { error: 'unknown' });
       if (rem && kind !== 'lines' && req.method !== 'GET') return send(res, 400, { error: 'channels are managed by the shared list (CHANNELS_URL)' });
@@ -112,23 +112,55 @@ async function handler(req, res) {
   } catch (e) { return send(res, 500, { error: String(e) }); }
 }
 
-const ADMIN_HTML = `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Panel</title>
-<style>body{font-family:sans-serif;max-width:900px;margin:20px auto;padding:0 12px}input,select,button{padding:6px;margin:2px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:4px;font-size:13px;word-break:break-all}h3{margin-top:24px}</style>
-<div dir=rtl><b>كلمة السر:</b> <input id=pw type=password> <button onclick="load()">دخول</button></div><div id=app></div>
+const ADMIN_HTML = `<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>لوحة التحكم</title>
+<style>
+*{box-sizing:border-box}body{font-family:system-ui,Tahoma,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:12px;max-width:760px;margin:auto}
+h2{margin:18px 0 8px;font-size:18px}input,select,button{font:inherit;padding:10px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;margin:3px 0;max-width:100%}
+input,select{width:100%}button{cursor:pointer;background:#2563eb;border:0;width:auto}button.g{background:#334155}button.r{background:#b91c1c}
+.card{background:#1e293b;border-radius:12px;padding:12px;margin:8px 0}.row{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.k{color:#94a3b8;font-size:12px;min-width:70px}.v{direction:ltr;text-align:left;word-break:break-all;flex:1;font-family:monospace;font-size:13px}
+.off{opacity:.5}.tag{font-size:12px;padding:2px 8px;border-radius:99px;background:#334155}.ok{background:#166534}.bad{background:#991b1b}
+small{color:#94a3b8}
+</style>
+<div id="login" class="card"><b>كلمة سر اللوحة</b><input id="pw" type="password" autocomplete="current-password"><button onclick="enter()">دخول</button><div id="err" style="color:#f87171"></div></div>
+<div id="app" style="display:none"></div>
 <script>
-const $=s=>document.querySelector(s);let DB;
-const api=(m,p,b)=>fetch('/api/'+p,{method:m,headers:{'x-admin-password':$('#pw').value,'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined}).then(r=>r.json());
-async function load(){DB=await api('GET','all');if(DB.error)return $('#app').textContent=DB.error;render()}
-function render(){const base=location.origin;
-$('#app').innerHTML=\`<h3>Categories</h3><input id=cn placeholder=name><button onclick="add('categories',{name:cn.value})">Add</button>
-<table>\${DB.categories.map(c=>\`<tr><td>\${c.id}</td><td>\${c.name}</td><td><button onclick="del('categories',\${c.id})">x</button></td></tr>\`).join('')}</table>
-<h3>Channels (official stream URLs only)</h3><input id=chn placeholder=name><input id=chu placeholder="stream url (http/https, m3u8)" size=40><input id=chl placeholder="logo url"><select id=chc>\${DB.categories.map(c=>\`<option value=\${c.id}>\${c.name}</option>\`).join('')}</select><button onclick="add('channels',{name:chn.value,url:chu.value,logo:chl.value,category_id:+chc.value||null})">Add</button>
-<table>\${DB.channels.map(c=>\`<tr><td>\${c.id}</td><td>\${c.name}</td><td>\${c.url}</td><td><button onclick="del('channels',\${c.id})">x</button></td></tr>\`).join('')}</table>
-<h3>Lines (subscribers)</h3><input id=lu placeholder="username (auto)"><input id=lp placeholder="password (auto)"><input id=ld placeholder="days (0=never)" size=10><button onclick="add('lines',{username:lu.value,password:lp.value,days:ld.value})">Add line</button>
-<table>\${DB.lines.map(l=>\`<tr><td>\${l.username}</td><td>\${l.password}</td><td>\${l.expires?new Date(l.expires*1000).toLocaleDateString():'never'}</td><td>Server URL: \${base}<br>Port: \${location.port||(location.protocol=='https:'?443:80)}<br>Username: \${l.username}<br>Password: \${l.password}<br><small>M3U: \${base}/get.php?username=\${l.username}&password=\${l.password}&type=m3u_plus</small></td><td><button onclick="del('lines',\${l.id})">x</button></td></tr>\`).join('')}</table>\`}
-async function add(k,b){const r=await api('POST',k,b);if(r.error)alert(r.error);load()}
-async function del(k,id){await api('DELETE',k+'/'+id);load()}
-</script>`;
+var DB,PW=sessionStorage.getItem('pw')||'',BASE=location.origin,PORT=location.port||(location.protocol=='https:'?'443':'80');
+function $(s){return document.querySelector(s)}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+function api(m,p,b){return fetch('/api/'+p,{method:m,headers:{'x-admin-password':PW,'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined}).then(function(r){return r.json()})}
+function enter(){PW=$('#pw').value;load()}
+function load(){api('GET','all').then(function(d){if(d.error){$('#err').textContent='كلمة السر غلط';sessionStorage.removeItem('pw');return}sessionStorage.setItem('pw',PW);DB=d;$('#login').style.display='none';$('#app').style.display='block';render()})}
+function cp(t,b){navigator.clipboard.writeText(t).then(function(){var o=b.textContent;b.textContent='تم';setTimeout(function(){b.textContent=o},900)})}
+function field(k,v){return '<div class="row"><span class="k">'+k+'</span><span class="v">'+esc(v)+'</span><button class="g" data-c="'+esc(v)+'" onclick="cp(this.dataset.c,this)">نسخ</button></div>'}
+function fmt(l){if(!l.expires)return 'بدون انتهاء';var d=new Date(l.expires*1000);return d.toLocaleDateString('en-GB')}
+function active(l){return l.enabled!==false&&(!l.expires||l.expires*1000>Date.now())}
+function render(){
+var h='<h2>الاشتراكات (Lines)</h2><div class="card"><div class="row"><input id="lu" placeholder="اسم المستخدم (تلقائي)" style="flex:1"><input id="lp" placeholder="كلمة السر (تلقائي)" style="flex:1"></div><div class="row"><input id="ld" type="number" placeholder="عدد الأيام (فاضي = بدون انتهاء)" style="flex:1"><input id="ln" placeholder="ملاحظة (اسم الشخص)" style="flex:1"></div><button onclick="addLine()">إضافة اشتراك</button></div>';
+DB.lines.forEach(function(l){
+h+='<div class="card'+(active(l)?'':' off')+'"><div class="row"><b>'+esc(l.note||l.username)+'</b><span class="tag '+(active(l)?'ok':'bad')+'">'+(l.enabled===false?'موقوف':(active(l)?'شغال':'منتهي'))+'</span><small>ينتهي: '+fmt(l)+'</small></div>'
++field('Server URL',BASE)+field('Port',PORT)+field('Username',l.username)+field('Password',l.password)
++field('M3U',BASE+'/get.php?username='+l.username+'&password='+l.password+'&type=m3u_plus&output=ts')
++'<div class="row"><button class="g" onclick="toggleLine('+l.id+','+(l.enabled===false)+')">'+(l.enabled===false?'تشغيل':'إيقاف')+'</button><button class="g" onclick="extend('+l.id+',30)">+30 يوم</button><button class="r" onclick="del(\\'lines\\','+l.id+')">حذف</button></div></div>'});
+var managed=!!DB.managed;
+h+='<h2>القنوات (روابط رسمية فقط)</h2>';
+if(managed)h+='<div class="card"><small>القنوات بتيجي من القائمة المشتركة (CHANNELS_URL). عدّل ملف channels.json في GitHub.</small></div>';
+else h+='<div class="card"><input id="chn" placeholder="اسم القناة"><input id="chu" placeholder="رابط البث الرسمي (http/https .m3u8)" style="direction:ltr"><input id="chl" placeholder="رابط اللوجو (اختياري)" style="direction:ltr"><select id="chc"><option value="">بدون قسم</option>'+DB.categories.map(function(c){return '<option value="'+c.id+'">'+esc(c.name)+'</option>'}).join('')+'</select><button onclick="addCh()">إضافة قناة</button></div>';
+DB.channels.forEach(function(c){h+='<div class="card'+(c.enabled===false?' off':'')+'"><div class="row"><b>'+esc(c.name)+'</b><small>#'+c.id+'</small></div><div class="v">'+esc(c.url)+'</div>'+(managed?'':'<div class="row"><button class="g" onclick="toggleCh('+c.id+','+(c.enabled===false)+')">'+(c.enabled===false?'تشغيل':'إيقاف')+'</button><button class="r" onclick="del(\\'channels\\','+c.id+')">حذف</button></div>')+'</div>'});
+if(!managed){h+='<h2>الأقسام</h2><div class="card"><div class="row"><input id="cn" placeholder="اسم القسم" style="flex:1"><button onclick="addCat()">إضافة</button></div>'+DB.categories.map(function(c){return '<div class="row"><span class="v">'+esc(c.name)+'</span><button class="r" onclick="del(\\'categories\\','+c.id+')">حذف</button></div>'}).join('')+'</div>'}
+h+='<p><button class="g" onclick="sessionStorage.removeItem(\\'pw\\');location.reload()">خروج</button></p>';
+$('#app').innerHTML=h}
+function done(r){if(r&&r.error)alert(r.error);load()}
+function addLine(){api('POST','lines',{username:$('#lu').value,password:$('#lp').value,days:$('#ld').value,note:$('#ln').value}).then(done)}
+function addCh(){api('POST','channels',{name:$('#chn').value,url:$('#chu').value,logo:$('#chl').value,category_id:+$('#chc').value||null}).then(done)}
+function addCat(){api('POST','categories',{name:$('#cn').value}).then(done)}
+function del(k,id){if(confirm('تأكيد الحذف؟'))api('DELETE',k+'/'+id).then(done)}
+function toggleLine(id,on){api('PUT','lines/'+id,{enabled:on}).then(done)}
+function toggleCh(id,on){api('PUT','channels/'+id,{enabled:on}).then(done)}
+function extend(id,d){var l=DB.lines.filter(function(x){return x.id==id})[0];var base=Math.max(l.expires||0,Math.floor(Date.now()/1000));api('PUT','lines/'+id,{expires:base+d*86400}).then(done)}
+if(PW)load();
+</script></html>
+`;
 
 module.exports = handler;
 if (require.main === module) http.createServer(handler).listen(process.env.PORT || 8080, () => console.log('listening'));
