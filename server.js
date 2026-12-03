@@ -295,12 +295,96 @@ function m3u(db, base, l) {
   return out;
 }
 
+
+async function sendMail(db, to, subject, text) {
+  const st = db.settings || {};
+  const smtp = st.mail_smtp || null;
+  if (smtp && smtp.host && smtp.user && smtp.pass) {
+    try {
+      const nm = require('nodemailer');
+      const port = Number(smtp.port || 465);
+      const tr = nm.createTransport({ host: smtp.host, port, secure: port === 465, auth: { user: smtp.user, pass: smtp.pass }, connectionTimeout: 12000 });
+      const info = await tr.sendMail({ from: smtp.from || smtp.user, to, subject, text });
+      return { ok: true, id: info.messageId };
+    } catch (e) { return { error: String(e) }; }
+  }
+  const url = st.mail_url || process.env.MAIL_URL;
+  const secret = st.mail_secret || process.env.MAIL_SECRET;
+  if (!url) return { error: 'mail_not_configured' };
+  try {
+    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ secret, to, subject, text }), signal: AbortSignal.timeout(15000) });
+    const txt = await r.text();
+    return { ok: r.ok, status: r.status, body: txt.slice(0, 200) };
+  } catch (e) { return { error: String(e) }; }
+}
+
+const RESET_HTML = `<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>كلمة سر جديدة</title>
+<style>body{font-family:system-ui,Tahoma,sans-serif;background:#0f172a;color:#e2e8f0;padding:16px;max-width:520px;margin:auto}
+input,button{font:inherit;padding:12px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;width:100%;margin:6px 0}
+button{background:#2563eb;border:0;cursor:pointer}.card{background:#1e293b;border-radius:12px;padding:14px}#m{font-size:14px;color:#f87171;margin-top:8px}</style>
+<div class="card"><h3>تعيين كلمة سر جديدة</h3>
+<input id="p1" type="password" placeholder="كلمة السر الجديدة (8 حروف على الأقل)" autocomplete="new-password">
+<input id="p2" type="password" placeholder="تأكيد كلمة السر" autocomplete="new-password">
+<button id="b">حفظ</button><div id="m"></div></div>
+<script>
+var t=new URLSearchParams(location.search).get('t')||'';
+document.getElementById('b').onclick=function(){
+ var p1=document.getElementById('p1').value,p2=document.getElementById('p2').value,m=document.getElementById('m');
+ m.style.color='#f87171';
+ if(p1.length<8){m.textContent='كلمة السر لازم 8 حروف على الأقل';return}
+ if(p1!==p2){m.textContent='الكلمتين مش زي بعض';return}
+ m.textContent='بيحفظ...';
+ fetch('/api/reset',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:t,password:p1})}).then(function(r){return r.json()}).then(function(d){
+  if(d.error){m.textContent=d.error;return}
+  m.style.color='#4ade80';m.textContent='تم. كلمة السر اتغيرت، تقدر تدخل بيها دلوقتي.';
+  setTimeout(function(){location.href='/admin'},1500);
+ }).catch(function(){m.textContent='حصلت مشكلة، جرب تاني'});
+};
+if(!t){document.getElementById('m').textContent='الرابط ناقص.'}
+</script></html>
+`;
+
 async function handler(req, res) {
   if (req.method === 'OPTIONS') return send(res, 204, '');
   const url = new URL(req.url, 'http://x'), path = url.pathname, q = url.searchParams;
   try {
     if (path === '/' ) return send(res, 200, 'Xtream-compatible panel. Admin at /admin', 'text/plain');
     if (path === '/admin') return send(res, 200, ADMIN_HTML, 'text/html');
+    if (path === '/reset' && req.method === 'GET') return send(res, 200, RESET_HTML, 'text/html');
+    if (path === '/api/forgot' && req.method === 'POST') {
+      const db = await load();
+      const body = await readBody(req);
+      const email = String(body.email || '').trim().toLowerCase();
+      db.settings = db.settings || {};
+      const adm = String(db.settings.admin_email || '').trim().toLowerCase();
+      const now = Date.now();
+      db.settings.reset_log = (db.settings.reset_log || []).filter(t => now - t < 864e5);
+      const reply = { ok: true, note: 'لو الإيميل مطابق، رابط التعيين هيوصلك على إيميل اللوحة.' };
+      if (!adm || email !== adm) { await new Promise(r => setTimeout(r, 700)); return send(res, 200, reply); }
+      if (db.settings.reset_log.length >= 5 || (db.settings.reset_sent_at && now - db.settings.reset_sent_at < 60000)) { reply.slow = true; return send(res, 200, reply); }
+      const token = crypto.randomBytes(24).toString('hex');
+      db.settings.reset = { hash: crypto.createHash('sha256').update(token).digest('hex'), exp: now + 30 * 60000 };
+      db.settings.reset_sent_at = now; db.settings.reset_log.push(now);
+      await save(db);
+      const link = origin(req) + '/reset?t=' + token;
+      const mail = await sendMail(db, adm, 'كلمة سر لوحة xpanel', 'اطلب كلمة سر جديدة من الرابط ده (صالح 30 دقيقة):\n\n' + link + '\n\nلو مش إنت اللي طلبت، تجاهل الرسالة.');
+      return send(res, 200, Object.assign(reply, { sent: !!mail.ok }));
+    }
+    if (path === '/api/reset' && req.method === 'POST') {
+      const db = await load();
+      const body = await readBody(req);
+      const token = String(body.token || ''), pw = String(body.password || '');
+      const st = db.settings || {}, r = st.reset;
+      if (!r || !r.hash) return send(res, 400, { error: 'الرابط مش صالح أو اتستخدم قبل كده' });
+      if (Date.now() > r.exp) return send(res, 400, { error: 'الرابط انتهى، اطلب واحد جديد' });
+      if (pw.length < 8) return send(res, 400, { error: 'كلمة السر لازم 8 حروف على الأقل' });
+      const h = crypto.createHash('sha256').update(token).digest('hex');
+      const A = Buffer.from(h, 'hex'), B = Buffer.from(r.hash, 'hex');
+      if (A.length !== B.length || !crypto.timingSafeEqual(A, B)) return send(res, 400, { error: 'الرابط مش صالح' });
+      db.settings.admin_password = pw; delete db.settings.reset; delete db.settings.reset_sent_at;
+      await save(db);
+      return send(res, 200, { ok: true });
+    }
     const db = await load();
     const rem = await syncRemote(); if (rem) { db.categories = rem.categories; db.channels = rem.channels; }
     if (path === '/cron') { const now = Math.floor(Date.now() / 1000); let n = 0; for (const src of db.sources || []) if (now - (src.last || 0) > 6 * 3600) { try { await runImport(db, src); n++; } catch (e) { src.error = String(e); } } if (n) await save(db); return send(res, 200, { refreshed: n }); }
@@ -347,6 +431,18 @@ async function handler(req, res) {
       const body = req.method === 'GET' ? {} : await readBody(req);
       const [, , kind, id] = path.split('/');
       if (req.method === 'GET' && kind === 'all') return send(res, 200, Object.assign({}, db, { managed: !!rem }));
+      if (kind === 'change-password' && req.method === 'POST') {
+        if (String(body.current || '') !== effPw) return send(res, 400, { error: 'كلمة السر الحالية غلط' });
+        if (String(body.password || '').length < 8) return send(res, 400, { error: 'كلمة السر الجديدة لازم 8 حروف على الأقل' });
+        db.settings = db.settings || {}; db.settings.admin_password = String(body.password);
+        await save(db); return send(res, 200, { ok: true });
+      }
+      if (kind === 'mail-test' && req.method === 'POST') {
+        const adm = String((db.settings || {}).admin_email || '');
+        if (!adm) return send(res, 400, { error: 'مفيش إيميل محفوظ' });
+        const r2 = await sendMail(db, adm, 'اختبار إرسال من لوحة xpanel', 'لو وصلتك الرسالة دي يبقى الإرسال شغال.');
+        return send(res, r2.ok ? 200 : 500, r2);
+      }
       if (kind === 'import' && req.method === 'POST') {
         if (rem) return send(res, 400, { error: 'managed by shared list' });
         if (!okUrl(body.url)) return send(res, 400, { error: 'ضع رابط http/https' });
@@ -385,7 +481,7 @@ input,select{width:100%}button{cursor:pointer;background:#2563eb;border:0;width:
 .off{opacity:.5}.tag{font-size:12px;padding:2px 8px;border-radius:99px;background:#334155}.ok{background:#166534}.bad{background:#991b1b}
 small{color:#94a3b8}
 </style>
-<div id="login" class="card"><b>كلمة سر اللوحة</b><input id="pw" type="password" autocomplete="current-password"><button onclick="enter()">دخول</button><div id="err" style="color:#f87171"></div></div>
+<div id="login" class="card"><b>كلمة سر اللوحة</b><input id="pw" type="password" autocomplete="current-password"><button onclick="enter()">دخول</button><div id="err" style="color:#f87171"></div><button class="g" style="margin-top:8px" onclick="document.getElementById(\'forgot\').style.display=\'block\'">نسيت كلمة السر</button><div id="forgot" style="display:none;margin-top:8px"><input id="fgm" placeholder="اكتب إيميلك" style="direction:ltr"><button class="g" onclick="forgot()">ابعت رابط التعيين</button><div id="fgr" style="color:#94a3b8;font-size:13px"></div></div></div><div id="pwcard" class="card" style="display:none"><b>تغيير كلمة السر</b><input id="cp1" type="password" placeholder="كلمة السر الحالية" autocomplete="current-password"><input id="cp2" type="password" placeholder="كلمة السر الجديدة (8 حروف على الأقل)" autocomplete="new-password"><button onclick="chpw()">حفظ</button><div id="cpr" style="color:#f87171"></div></div>
 <div id="app" style="display:none"></div>
 <script>
 var DB,PW=sessionStorage.getItem('pw')||'',BASE=location.origin,PORT=location.port||(location.protocol=='https:'?'443':'80');
@@ -393,7 +489,9 @@ function $(s){return document.querySelector(s)}
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
 function api(m,p,b){return fetch('/api/'+p,{method:m,headers:{'x-admin-password':PW,'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined}).then(function(r){return r.json()})}
 function enter(){PW=$('#pw').value;load()}
-function load(){api('GET','all').then(function(d){if(d.error){$('#err').textContent='كلمة السر غلط';sessionStorage.removeItem('pw');return}sessionStorage.setItem('pw',PW);DB=d;$('#login').style.display='none';$('#app').style.display='block';render()})}
+function forgot(){var e=document.getElementById('fgm').value,r=document.getElementById('fgr');r.textContent='بيبعت...';fetch('/api/forgot',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:e})}).then(function(x){return x.json()}).then(function(d){r.textContent=(d&&d.sent===false)?'الإرسال مش متظبط في اللوحة لسه.':(d.note||'تم')}).catch(function(){r.textContent='حصلت مشكلة، جرب تاني'})}
+function chpw(){var a=document.getElementById('cp1').value,b=document.getElementById('cp2').value,o=document.getElementById('cpr');o.style.color='#f87171';fetch('/api/change-password',{method:'POST',headers:{'x-admin-password':PW,'Content-Type':'application/json'},body:JSON.stringify({current:a,password:b})}).then(function(x){return x.json()}).then(function(d){if(d.error){o.textContent=d.error;return}o.style.color='#4ade80';o.textContent='تم تغيير كلمة السر';sessionStorage.removeItem('pw');setTimeout(function(){location.reload()},1200)})}
+function load(){api('GET','all').then(function(d){if(d.error){$('#err').textContent='كلمة السر غلط';sessionStorage.removeItem('pw');return}sessionStorage.setItem('pw',PW);DB=d;$('#login').style.display='none';$('#app').style.display='block';var pc=document.getElementById('pwcard');if(pc)pc.style.display='block';render()})}
 function cp(t,b){navigator.clipboard.writeText(t).then(function(){var o=b.textContent;b.textContent='تم';setTimeout(function(){b.textContent=o},900)})}
 function field(k,v){return '<div class="row"><span class="k">'+k+'</span><span class="v">'+esc(v)+'</span><button class="g" data-c="'+esc(v)+'" onclick="cp(this.dataset.c,this)">نسخ</button></div>'}
 function fmt(l){if(!l.expires)return 'بدون انتهاء';var d=new Date(l.expires*1000);return d.toLocaleDateString('en-GB')}
