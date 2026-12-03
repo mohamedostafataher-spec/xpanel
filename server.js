@@ -44,6 +44,49 @@ const okUrl = u => /^https?:\/\//i.test(u);
 // ---------- importer: any URL, auto-detect ----------
 const UA = { 'User-Agent': 'Mozilla/5.0 (compatible; Xpanel)' };
 async function getText(u, n = 600000) { const r = await fetch(u, { headers: UA, signal: AbortSignal.timeout(12000), redirect: 'follow' }); const t = await r.text(); return { status: r.status, text: t.slice(0, n), url: r.url, type: r.headers.get('content-type') || '' }; }
+// ---------- source policy: official / free only ----------
+const PIRATE_RX = /yalla|koo?ra|koralive|bein-?match|hesgoal|totalsportek|footybite|yacine|match-?online|socolive|fawa-?news|kora-?star|live-?koora|as-?kora|shoof|koragoal|kora-extra|365kora|yallakora-live/i;
+const PAID_RX = /bein|espn|dazn|sky-?sport|skysports|canal\+|canalplus|supersport|astro|viaplay|ziggo|eurosport|arena-?sport|elevensports|polsat|setanta|nba-?tv|nfl|tnt-?sport|movistar|star-?sports|sony-?liv|shahid|osn\+|peacock|paramount/i;
+function hostOf(u) { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return ''; } }
+function policyRefusal(host) {
+  if (PIRATE_RX.test(host)) return 'الموقع ده بث مقرصن لقنوات مدفوعة، مش هينفع يتضاف. هات مصدر رسمي أو مجاني.';
+  if (PAID_RX.test(host)) return 'ده موقع قناة مدفوعة، اللوحة للمصادر الرسمية المجانية بس.';
+  return '';
+}
+function dropPaid(items) { return items.filter(it => !PAID_RX.test(hostOf(it.url)) && !PAID_RX.test(it.name || '')); }
+
+// ---------- JS-rendered pages: real-browser capture ----------
+let chromiumMod = null, puppeteerMod = null;
+async function renderCapture(pageUrl) {
+  if (!chromiumMod) { chromiumMod = require('@sparticuz/chromium'); puppeteerMod = require('puppeteer-core'); }
+  const chromium = chromiumMod.default || chromiumMod;
+  if (chromium.setGraphicsMode !== undefined) chromium.setGraphicsMode = false;
+  const browser = await puppeteerMod.launch({
+    args: chromium.args.concat(['--autoplay-policy=no-user-gesture-required', '--mute-audio']),
+    executablePath: await chromium.executablePath(),
+    headless: chromium.headless !== undefined ? chromium.headless : 'shell',
+  });
+  const streams = new Map();
+  try {
+    const page = await browser.newPage();
+    await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
+    page.on('response', res => {
+      try {
+        const ru = res.url(); const ct = (res.headers()['content-type'] || '').toLowerCase();
+        if (/\.(m3u8|mpd)(\?|$)/i.test(ru) || /mpegurl|dash\+xml/.test(ct)) {
+          if (!/doubleclick|googlesyndication|imasdk|\/ads?[\/_.-]/i.test(ru)) streams.set(ru.split('?')[0], ru);
+        }
+      } catch {}
+    });
+    await page.goto(pageUrl, { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
+    await new Promise(r => setTimeout(r, 3500));
+    for (const sel of ['video', '.vjs-big-play-button', '.jw-icon-display', '[class*="play" i]']) {
+      try { const el = await page.$(sel); if (el) await el.click().catch(() => {}); } catch {}
+    }
+    await new Promise(r => setTimeout(r, 12000));
+  } finally { await browser.close().catch(() => {}); }
+  return [...streams.values()];
+}
 function parseM3U(t, base) {
   const out = []; let name = '', logo = '', grp = '', cc = '', lang = '';
   for (let l of t.split(/\r?\n/)) { l = l.trim();
@@ -153,6 +196,8 @@ async function detect(url) {
   const found = []; const note = [];
   let u; try { u = new URL(url); } catch { return { items: [], note: 'الرابط مش صحيح' }; }
   const host = u.hostname.replace(/^www\./, '');
+  const refused = policyRefusal(host);
+  if (refused) return { items: [], note: refused };
   if (/(^|\.)(youtube\.com|youtu\.be)$/.test(host)) return { items: [], note: 'روابط يوتيوب مش بتشتغل جوه برامج IPTV (مفيش رابط بث مباشر). استخدم رابط M3U/m3u8 رسمي من نفس الجهة أو قناتها على موقعها.' };
   if (host === 'archive.org') {
     const id = (u.pathname.match(/^\/(?:details|download)\/([^/?#]+)/) || [])[1];
@@ -171,6 +216,14 @@ async function detect(url) {
     return { items: found, note: found.length ? '' : 'مفيش ملفات فيديو في الصفحة دي' };
   }
   let r; try { r = await getText(url); } catch (e) { return { items: [], note: 'الموقع مردّش: ' + e.message }; }
+  if (r.status === 403) {
+    // حماية ضد البوتات غالباً: جرّب بمتصفح حقيقي
+    let cap = []; try { cap = await renderCapture(r.url); } catch {}
+    const f = []; const seen = new Set(); let k = 0;
+    for (const x of cap) { if (seen.has(x) || k >= 20) continue; seen.add(x); k++; f.push({ name: cap.length > 1 ? host + ' ' + k : host, url: x, logo: '' }); }
+    const kept = dropPaid(f);
+    return { items: kept, note: kept.length ? '' : 'الموقع رجّع خطأ 403 ومتلقاش بث حتى بمتصفح حقيقي.' };
+  }
   if (r.status >= 400) return { items: [], note: 'الموقع رجّع خطأ ' + r.status };
   const t = r.text.trimStart();
   if (t.startsWith('#EXTM3U')) {
@@ -183,7 +236,16 @@ async function detect(url) {
   let i = 0; for (const x of urls) { if (i >= 30) break; i++;
     if (/\.m3u(\?|$)/i.test(x)) { try { const p = await getText(x); parseM3U(p.text, x).slice(0, 200).forEach(e => found.push(e)); } catch {} }
     else found.push({ name: urls.size > 1 ? title.trim() + ' ' + i : title.trim(), url: x, logo: '', type: /\.mp4/i.test(x) ? 'movie' : 'live' }); }
-  return { items: found, note: found.length ? '' : 'مفيش رابط بث (m3u8/M3U/mp4) ظاهر في الصفحة دي. الصفحة غالباً بتبني البث بجافاسكربت؛ هات رابط القايمة أو m3u8 من الجهة الرسمية.' };
+  if (!found.length) {
+    // الصفحة بتبني البث بجافاسكربت: افتحها بمتصفح حقيقي والتقط رابط البث من الشبكة
+    let cap = [];
+    try { cap = await renderCapture(r.url); } catch (e) { note.push('تشغيل المتصفح: ' + String(e && e.message || e).slice(0, 80)); }
+    const seen = new Set(); let k = 0;
+    for (const x of cap) { if (seen.has(x) || k >= 20) continue; seen.add(x); k++;
+      found.push({ name: (cap.length > 1 ? title.trim() + ' ' + k : title.trim()), url: x, logo: '' }); }
+  }
+  const kept = dropPaid(found);
+  return { items: kept, note: kept.length ? '' : (found.length ? 'اللينكات اللي اتلاقت لقنوات مدفوعة، مش هتتضاف. اللوحة للمصادر الرسمية المجانية بس.' : 'مفيش رابط بث اتلاقى حتى بعد فتح الصفحة بمتصفح حقيقي. اتأكد إن الصفحة فيها بث شغال، أو هات رابط m3u8 من الجهة الرسمية.') };
 }
 async function runImport(db, src) {
   const d = await detect(src.url);
@@ -200,6 +262,18 @@ async function runImport(db, src) {
 }
 
 function findLine(db, u, p) { return db.lines.find(l => l.username === u && l.password === p); }
+function sessKey(req) { const ip = String(req.headers['x-forwarded-for'] || (req.socket && req.socket.remoteAddress) || '').split(',')[0].trim(); return crypto.createHash('sha1').update(ip + '|' + (req.headers['user-agent'] || '')).digest('hex').slice(0, 10); }
+// قفل ضد مشاركة الحساب: جلسة واحدة في نفس الوقت لكل خط
+function checkShare(l, req) {
+  const now = Math.floor(Date.now() / 1000);
+  if (l.locked) return 'locked';
+  const k = sessKey(req);
+  const s = (l.sessions && typeof l.sessions === 'object') ? l.sessions : {};
+  for (const key of Object.keys(s)) if (now - s[key] > 300) delete s[key];
+  if (Object.keys(s).some(x => x !== k)) { l.locked = true; l.sessions = {}; return 'just-locked'; }
+  const prev = s[k] || 0; s[k] = now; l.sessions = s;
+  return (prev && now - prev < 60) ? 'ok-cached' : 'ok';
+}
 function lineActive(l) { return l.enabled !== false && (!l.expires || l.expires * 1000 > Date.now()); }
 function origin(req) { const h = req.headers; return (h['x-forwarded-proto'] || 'http') + '://' + (h['x-forwarded-host'] || h.host); }
 
@@ -234,6 +308,10 @@ async function handler(req, res) {
     if (path === '/player_api.php' || path === '/get.php' || path === '/panel_api.php') {
       const l = findLine(db, q.get('username'), q.get('password'));
       if (!l) return send(res, 200, { user_info: { auth: 0 } });
+      { const sh = checkShare(l, req);
+        if (sh === 'just-locked') { await save(db); return send(res, 200, { user_info: { auth: 0, status: 'Locked', message: 'الحساب اتقفل لأنه اتفتح من جهاز تاني في نفس الوقت' } }); }
+        if (sh === 'locked') return send(res, 200, { user_info: { auth: 0, status: 'Locked', message: 'الحساب مقفول' } });
+        if (sh === 'ok') save(db).catch(() => {}); }
       if (path === '/get.php') return lineActive(l) ? send(res, 200, m3u(db, origin(req), l), 'audio/x-mpegurl') : send(res, 403, 'Expired', 'text/plain');
       const a = q.get('action');
       if (!a) return send(res, 200, userInfo(l, req));
@@ -256,6 +334,10 @@ async function handler(req, res) {
     if (m && !path.startsWith('/api/')) {
       const l = findLine(db, m[1], m[2]); const c = db.channels.find(c => String(c.id) === m[3]);
       if (!l || !lineActive(l) || !c || c.enabled === false) return send(res, 403, 'Forbidden', 'text/plain');
+      { const sh = checkShare(l, req);
+        if (sh === 'just-locked') { await save(db); return send(res, 403, 'Locked: account opened on another device', 'text/plain'); }
+        if (sh === 'locked') return send(res, 403, 'Locked', 'text/plain');
+        if (sh === 'ok') save(db).catch(() => {}); }
       res.writeHead(302, { Location: c.url }); return res.end();
     }
     // ---- Admin API ----
@@ -274,6 +356,8 @@ async function handler(req, res) {
       }
       if (kind === 'sources' && req.method === 'POST' && id) { const src = (db.sources || []).find(x => String(x.id) === id); if (!src) return send(res, 404, { error: 'not found' }); const d = await runImport(db, src); await save(db); return send(res, 200, { imported: src.count || 0, note: d.note || '' }); }
       if (kind === 'sources' && req.method === 'DELETE') { const src = (db.sources || []).find(x => String(x.id) === id); db.sources = (db.sources || []).filter(x => String(x.id) !== id); db.channels = db.channels.filter(c => String(c.src) !== id); await save(db); return send(res, 200, { ok: true }); }
+      if (kind === 'wipe' && req.method === 'POST') { db.channels = []; db.sources = []; db.categories = []; await save(db); return send(res, 200, { ok: true }); }
+      if (kind === 'bulk-delete' && req.method === 'POST') { const ids = new Set((body.ids || []).map(String)); if (body.kind === 'sources') { db.sources = (db.sources || []).filter(x => !ids.has(String(x.id))); db.channels = db.channels.filter(c => !ids.has(String(c.src))); } else { const cc = { categories: db.categories, channels: db.channels, lines: db.lines }[body.kind]; if (!cc) return send(res, 400, { error: 'unknown' }); for (let i = cc.length - 1; i >= 0; i--) if (ids.has(String(cc[i].id))) cc.splice(i, 1); } await save(db); return send(res, 200, { ok: true }); }
       const coll = { categories: db.categories, channels: db.channels, lines: db.lines }[kind];
       if (!coll) return send(res, 404, { error: 'unknown' });
       if (rem && kind !== 'lines' && kind !== 'import' && req.method !== 'GET') return send(res, 400, { error: 'channels are managed by the shared list (CHANNELS_URL)' });
@@ -316,16 +400,18 @@ function active(l){return l.enabled!==false&&(!l.expires||l.expires*1000>Date.no
 function render(){
 var h='<h2>الاشتراكات (Lines)</h2><div class="card"><div class="row"><input id="lu" placeholder="اسم المستخدم (تلقائي)" style="flex:1"><input id="lp" placeholder="كلمة السر (تلقائي)" style="flex:1"></div><div class="row"><input id="ld" type="number" placeholder="عدد الأيام (فاضي = بدون انتهاء)" style="flex:1"><input id="ln" placeholder="ملاحظة (اسم الشخص)" style="flex:1"></div><button onclick="addLine()">إضافة اشتراك</button></div>';
 DB.lines.forEach(function(l){
-h+='<div class="card'+(active(l)?'':' off')+'"><div class="row"><b>'+esc(l.note||l.username)+'</b><span class="tag '+(active(l)?'ok':'bad')+'">'+(l.enabled===false?'موقوف':(active(l)?'شغال':'منتهي'))+'</span><small>ينتهي: '+fmt(l)+'</small></div>'
+h+='<div class="card'+(active(l)?'':' off')+'"><div class="row"><b>'+esc(l.note||l.username)+'</b><span class="tag '+(active(l)?'ok':'bad')+'">'+(l.enabled===false?'موقوف':(active(l)?'شغال':'منتهي'))+'</span>'+(l.locked?'<span class="tag bad">مقفول 🔒 (اتفتح من جهاز تاني)</span>':'')+'<small>ينتهي: '+fmt(l)+'</small></div>'
 +field('Server URL',BASE)+field('Port',PORT)+field('Username',l.username)+field('Password',l.password)
 +field('M3U',BASE+'/get.php?username='+l.username+'&password='+l.password+'&type=m3u_plus&output=ts')
-+'<div class="row"><button class="g" onclick="toggleLine('+l.id+','+(l.enabled===false)+')">'+(l.enabled===false?'تشغيل':'إيقاف')+'</button><button class="g" onclick="extend('+l.id+',30)">+30 يوم</button><button class="r" onclick="del(\\'lines\\','+l.id+')">حذف</button></div></div>'});
++'<div class="row"><button class="g" onclick="toggleLine('+l.id+','+(l.enabled===false)+')">'+(l.enabled===false?'تشغيل':'إيقاف')+'</button><button class="g" onclick="extend('+l.id+',30)">+30 يوم</button>'+(l.locked?'<button class="g" onclick="unlock('+l.id+')">فك القفل</button>':'')+'<button class="r" onclick="del(\\'lines\\','+l.id+')">حذف</button></div></div>'});
 var managed=!!DB.managed;
 h+='<h2>القنوات (روابط رسمية فقط)</h2>';
 if(managed)h+='<div class="card"><small>القنوات بتيجي من القائمة المشتركة (CHANNELS_URL). عدّل ملف channels.json في GitHub.</small></div>';
 else h+='<div class="card"><input id="chn" placeholder="اسم القناة"><input id="chu" placeholder="رابط البث الرسمي (http/https .m3u8)" style="direction:ltr"><input id="chl" placeholder="رابط اللوجو (اختياري)" style="direction:ltr"><select id="chc"><option value="">بدون قسم</option>'+DB.categories.map(function(c){return '<option value="'+c.id+'">'+esc(c.name)+'</option>'}).join('')+'</select><button onclick="addCh()">إضافة قناة</button></div>';
-DB.channels.forEach(function(c){h+='<div class="card'+(c.enabled===false?' off':'')+'"><div class="row"><b>'+esc(c.name)+'</b><small>#'+c.id+'</small></div><div class="v">'+esc(c.url)+'</div>'+(managed?'':'<div class="row"><button class="g" onclick="toggleCh('+c.id+','+(c.enabled===false)+')">'+(c.enabled===false?'تشغيل':'إيقاف')+'</button><button class="r" onclick="del(\\'channels\\','+c.id+')">حذف</button></div>')+'</div>'});
-if(!managed){h+='<h2>الأقسام</h2><div class="card"><div class="row"><input id="cn" placeholder="اسم القسم" style="flex:1"><button onclick="addCat()">إضافة</button></div>'+DB.categories.map(function(c){return '<div class="row"><span class="v">'+esc(c.name)+'</span><button class="r" onclick="del(\\'categories\\','+c.id+')">حذف</button></div>'}).join('')+'</div>'}
+if(!managed&&DB.channels.length)h+='<div class="row"><button class="g" onclick="selAll(\'channels\',true)">تحديد الكل</button><button class="g" onclick="selAll(\'channels\',false)">إلغاء التحديد</button><button class="r" onclick="bulkDel(\'channels\')">حذف المحدد</button></div>';
+DB.channels.forEach(function(c){h+='<div class="card'+(c.enabled===false?' off':'')+'"><div class="row">'+(managed?'':'<input type="checkbox" data-sel="channels" value="'+c.id+'">')+'<b>'+esc(c.name)+'</b><small>#'+c.id+'</small></div><div class="v">'+esc(c.url)+'</div>'+(managed?'':'<div class="row"><button class="g" onclick="toggleCh('+c.id+','+(c.enabled===false)+')">'+(c.enabled===false?'تشغيل':'إيقاف')+'</button><button class="r" onclick="del(\\'channels\\','+c.id+')">حذف</button></div>')+'</div>'});
+if(!managed){h+='<h2>الأقسام</h2><div class="card"><div class="row"><input id="cn" placeholder="اسم القسم" style="flex:1"><button onclick="addCat()">إضافة</button></div><div class="row"><button class="g" onclick="selAll(\'categories\',true)">تحديد الكل</button><button class="r" onclick="bulkDel(\'categories\')">حذف المحدد</button></div>'+DB.categories.map(function(c){return '<div class="row"><input type="checkbox" data-sel="categories" value="'+c.id+'"><span class="v">'+esc(c.name)+'</span><button class="r" onclick="del(\\'categories\\','+c.id+')">حذف</button></div>'}).join('')+'</div>'}
+h+='<p><button class="r" onclick="wipeAll()">🗑 مسح كل المحتوى (قنوات + أقسام + مصادر)</button></p>';
 h+='<p><button class="g" onclick="sessionStorage.removeItem(\\'pw\\');location.reload()">خروج</button></p>';
 $('#app').innerHTML=h;extra()}
 function done(r){if(r&&r.error)alert(r.error);load()}
@@ -335,6 +421,10 @@ function addCat(){api('POST','categories',{name:$('#cn').value}).then(done)}
 function del(k,id){if(confirm('تأكيد الحذف؟'))api('DELETE',k+'/'+id).then(done)}
 function toggleLine(id,on){api('PUT','lines/'+id,{enabled:on}).then(done)}
 function toggleCh(id,on){api('PUT','channels/'+id,{enabled:on}).then(done)}
+function unlock(id){api('PUT','lines/'+id,{locked:false,sessions:{}}).then(done)}
+function selAll(k,on){document.querySelectorAll('input[data-sel="'+k+'"]').forEach(function(x){x.checked=on})}
+function bulkDel(k){var ids=[];document.querySelectorAll('input[data-sel="'+k+'"]:checked').forEach(function(x){ids.push(+x.value)});if(!ids.length)return alert('حدد عناصر الأول');if(confirm('حذف '+ids.length+' عنصر؟'))api('POST','bulk-delete',{kind:k,ids:ids}).then(done)}
+function wipeAll(){if(confirm('ده هيمسح كل القنوات والأقسام والمصادر نهائياً! متأكد؟')&&confirm('تأكيد أخير: مسح كل المحتوى؟ (الاشتراكات هتفضل)'))api('POST','wipe').then(done)}
 function extend(id,d){var l=DB.lines.filter(function(x){return x.id==id})[0];var base=Math.max(l.expires||0,Math.floor(Date.now()/1000));api('PUT','lines/'+id,{expires:base+d*86400}).then(done)}
 
 var TN={live:"بث مباشر",movie:"أفلام",series:"مسلسلات"};
@@ -343,7 +433,7 @@ function extra(){
 var h="<h2>استيراد من رابط</h2><div class=\\"card\\"><div class=\\"v\\" style=\\"color:#fbbf24;font-family:inherit;direction:rtl\\">⚠️ مصادر رسمية وقانونية فقط (قنوات مجانية رسمية، Internet Archive، قوايم المصدر الرسمي). ممنوع أي بث مقرصن أو إعادة بث قنوات مدفوعة.</div>"
 +"<input id=\\"iu\\" placeholder=\\"الصق أي رابط: M3U / m3u8 / صفحة موقع رسمي / Internet Archive\\" style=\\"direction:ltr\\"><select id=\\"ic\\">"+opts("")+"</select>"
 +"<select id=\\"it\\"><option value=\\"\\">النوع تلقائي</option><option value=\\"live\\">بث مباشر</option><option value=\\"movie\\">أفلام</option><option value=\\"series\\">مسلسلات</option></select><button onclick=\\"doImport()\\">استيراد</button><div id=\\"im\\"></div><small>بيتحدّث تلقائي كل يوم.</small></div>";
-h+="<h2>المصادر المستوردة</h2>"+((DB.sources||[]).length?(DB.sources||[]).map(function(x){return "<div class=\\"card\\"><div class=\\"v\\">"+esc(x.url)+"</div><small>"+(x.count||0)+" عنصر"+(x.error?" - "+esc(x.error):"")+"</small><div class=\\"row\\"><button class=\\"g\\" onclick=\\"refSrc("+x.id+")\\">تحديث</button><button class=\\"r\\" onclick=\\"del(\\'sources\\',"+x.id+")\\">حذف</button></div></div>"}).join(""):"<div class=\\"card\\"><small>لسه مفيش</small></div>");
+h+="<h2>المصادر المستوردة</h2>"+((DB.sources||[]).length?'<div class="row"><button class="g" onclick="selAll(\'sources\',true)">تحديد الكل</button><button class="r" onclick="bulkDel(\'sources\')">حذف المحدد</button></div>'+(DB.sources||[]).map(function(x){return "<div class=\\"card\\"><div class=\\"row\\"><input type='checkbox' data-sel='sources' value='"+x.id+"'></div><div class=\\"v\\">"+esc(x.url)+"</div><small>"+(x.count||0)+" عنصر"+(x.error?" - "+esc(x.error):"")+"</small><div class=\\"row\\"><button class=\\"g\\" onclick=\\"refSrc("+x.id+")\\">تحديث</button><button class=\\"r\\" onclick=\\"del(\\'sources\\',"+x.id+")\\">حذف</button></div></div>"}).join(""):"<div class=\\"card\\"><small>لسه مفيش</small></div>");
 h+="<h2>إضافة يدوية (فيلم / حلقة مسلسل)</h2><div class=\\"card\\"><input id=\\"mn\\" placeholder=\\"الاسم\\"><input id=\\"mu\\" placeholder=\\"رابط mp4 / m3u8 رسمي\\" style=\\"direction:ltr\\"><select id=\\"mt\\" onchange=\\"document.getElementById(\\'ms\\').style.display=this.value==\\'series\\'?\\'block\\':\\'none\\'\\"><option value=\\"movie\\">فيلم</option><option value=\\"series\\">حلقة مسلسل</option><option value=\\"live\\">بث مباشر</option></select><select id=\\"mc\\">"+opts("")+"</select>"
 +"<div id=\\"ms\\" style=\\"display:none\\"><input id=\\"msn\\" placeholder=\\"اسم المسلسل\\"><input id=\\"mse\\" type=\\"number\\" placeholder=\\"رقم الموسم\\"><input id=\\"mep\\" type=\\"number\\" placeholder=\\"رقم الحلقة\\"></div><button onclick=\\"addManual()\\">إضافة</button></div>";
 h+="<h2>قسم جديد</h2><div class=\\"card\\"><input id=\\"xn\\" placeholder=\\"اسم القسم (مع إيموجي)\\"><select id=\\"xt\\"><option value=\\"live\\">بث مباشر</option><option value=\\"movie\\">أفلام</option><option value=\\"series\\">مسلسلات</option></select><button onclick=\\"addCat2()\\">إضافة قسم</button></div>";
