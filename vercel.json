@@ -1,1 +1,1 @@
-{"rewrites":[{"source":"/(.*)","destination":"/api/index"}],"crons":[{"path":"/cron","schedule":"0 3 * * *"}]}
+{"rewrites":[{"source":"/(.*)","destination":"/api/index"}],"crons":[{"path":"/cron","schedule":"0 3 * * *"}],"functions":{"api/index.js":{"memory":2048,"maxDuration":60}}}
