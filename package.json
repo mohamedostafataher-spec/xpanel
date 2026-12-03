@@ -1,0 +1,9 @@
+{
+  "name": "xpanel",
+  "version": "1.0.0",
+  "dependencies": {
+    "@sparticuz/chromium": "^158.0.0",
+    "puppeteer-core": "^26.0.0"
+  },
+  "private": true
+}
