@@ -342,7 +342,8 @@ async function handler(req, res) {
     }
     // ---- Admin API ----
     if (path.startsWith('/api/')) {
-      if (req.headers['x-admin-password'] !== ADMIN_PASSWORD) return send(res, 401, { error: 'unauthorized' });
+      const effPw = (db.settings && db.settings.admin_password) || ADMIN_PASSWORD;
+      if (req.headers['x-admin-password'] !== effPw) return send(res, 401, { error: 'unauthorized' });
       const body = req.method === 'GET' ? {} : await readBody(req);
       const [, , kind, id] = path.split('/');
       if (req.method === 'GET' && kind === 'all') return send(res, 200, Object.assign({}, db, { managed: !!rem }));
