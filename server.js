@@ -45,11 +45,109 @@ const okUrl = u => /^https?:\/\//i.test(u);
 const UA = { 'User-Agent': 'Mozilla/5.0 (compatible; Xpanel)' };
 async function getText(u, n = 600000) { const r = await fetch(u, { headers: UA, signal: AbortSignal.timeout(12000), redirect: 'follow' }); const t = await r.text(); return { status: r.status, text: t.slice(0, n), url: r.url, type: r.headers.get('content-type') || '' }; }
 function parseM3U(t, base) {
-  const out = []; let name = '', logo = '', grp = '';
+  const out = []; let name = '', logo = '', grp = '', cc = '', lang = '';
   for (let l of t.split(/\r?\n/)) { l = l.trim();
-    if (l.startsWith('#EXTINF')) { name = (l.split(',').slice(1).join(',') || '').trim(); logo = (l.match(/tvg-logo="([^"]*)"/) || [])[1] || ''; grp = (l.match(/group-title="([^"]*)"/) || [])[1] || ''; }
-    else if (l && !l.startsWith('#') && name) { let u = l; try { u = new URL(l, base).href } catch {} if (okUrl(u)) out.push({ name, url: u, logo, group: grp }); name = ''; } }
+    if (l.startsWith('#EXTINF')) { name = (l.split(',').slice(1).join(',') || '').trim(); logo = (l.match(/tvg-logo="([^"]*)"/) || [])[1] || ''; grp = (l.match(/group-title="([^"]*)"/) || [])[1] || ''; cc = (l.match(/tvg-country="([^"]*)"/) || [])[1] || ''; lang = (l.match(/tvg-language="([^"]*)"/) || [])[1] || ''; }
+    else if (l && !l.startsWith('#') && name) { let u = l; try { u = new URL(l, base).href } catch {} if (okUrl(u)) out.push({ name, url: u, logo, group: grp, country: cc, lang }); name = ''; } }
   return out;
+}
+
+// ---------- auto-sort: "CC || TYPE" categories ----------
+const KIND_KEYS = [
+  ['QURAN', /quran|قر[اآ]ن|مصحف|القرا[اآ]ن/i],
+  ['ISLAMIC', /islam|ديني|دينية|makkah|mecca|مكة|madina|المدينة|azkar|اذكار|hadith|حديث/i],
+  ['NEWS', /news|أخبار|اخبار|إخبارية|اخبارية|jazeera|alarabiya|العربية|info|france ?24|sky news|cnn|bbc|dw|euronews|cgtn|ntv|الحدث/i],
+  ['SPORTS', /sport|رياضة|رياضي|كورة|koora|fifa|red bull|desporto|deportes|football|match|مباريات|stadium/i],
+  ['KIDS', /kids|أطفال|اطفال|cartoon|كرتون|kinder|baby|junior|\bjr\b|spacetoon|سبيس تون|طيور|toyor/i],
+  ['MUSIC', /music|موسيقى|اغاني|أغاني|طرب|muziek|musique|musica|mazzika|stingray|qello|concert|djazz|jazz|clip|كليب/i],
+  ['DOCS', /doc|وثائقي|وثائقية|documentary|nature|geographic|curiosity|planet|history channel|تاريخي/i],
+  ['CINEMA', /cinema|movie|film|أفلام|افلام|سينما|aflam|theater/i],
+  ['RADIO', /radio|إذاعة|اذاعة|\bfm\b/i]
+];
+const CC_KEYS = [
+  ['EG', /\bEG\b|egypt|مصر|مصرية|النيل|nile|masr|cairo/i],
+  ['SA', /\bSA\b|saudi|السعودية|saudia|ksa|ثقافية|thaqafiya|sbc/i],
+  ['AE', /\bAE\b|emirates|الإمارات|الامارات|dubai|أبوظبي|abu dhabi|sharjah|الشارقة/i],
+  ['QA', /\bQA\b|qatar|قطر|alkass|الكأس/i],
+  ['JO', /\bJO\b|jordan|الأردن|الاردن/i],
+  ['OM', /\bOM\b|oman|عمان|سلطنة/i],
+  ['BH', /\bBH\b|bahrain|البحرين/i],
+  ['KW', /\bKW\b|kuwait|الكويت/i],
+  ['IQ', /\bIQ\b|iraq|العراق|بغداد/i],
+  ['LY', /\bLY\b|libya|ليبيا/i],
+  ['DZ', /\bDZ\b|algeria|الجزائر/i],
+  ['MA', /\bMA\b|morocco|المغرب/i],
+  ['TN', /\bTN\b|tunisia|تونس/i],
+  ['SD', /\bSD\b|sudan|السودان/i],
+  ['YE', /\bYE\b|yemen|اليمن/i],
+  ['PS', /\bPS\b|palestine|فلسطين|alquds|القدس/i],
+  ['SY', /\bSY\b|syria|سوريا/i],
+  ['LB', /\bLB\b|lebanon|لبنان/i],
+  ['FR', /\bFR\b|france|french|français|francais/i],
+  ['DE', /\bDE\b|german|deutsch|aleman/i],
+  ['NL', /\bNL\b|dutch|nederland|holland/i],
+  ['PT', /\bPT\b|portug|bras/i],
+  ['ES', /\bES\b|spain|espan|tdt/i],
+  ['IT', /\bIT\b|ital|إيطالي/i],
+  ['TR', /\bTR\b|turk|تركي/i],
+  ['UK', /\bUK\b|british|bbc/i],
+  ['US', /\bUS\b|\bUSA\b|america|abc|cbs|nbc|pbs/i]
+];
+const KIND_NAME = { NEWS: 'NEWS', SPORTS: 'SPORTS', KIDS: 'KIDS', MUSIC: 'MUSIC', DOCS: 'DOCS', CINEMA: 'CINEMA', ISLAMIC: 'ISLAMIC TV', QURAN: 'QURAN KARIM', RADIO: 'RADIO', GENERAL: 'GENERAL' };
+const KIND_LABEL = {
+  NEWS: { AR: 'ARABIC NEWS', EG: 'EGYPT NEWS', FR: 'FRANCE INFO', EN: 'WORLD NEWS' },
+  SPORTS: { AR: 'ARABIC SPORTS', EG: 'EGYPT SPORTS', PT: 'DESPORTO', ES: 'DEPORTES' },
+  KIDS: { AR: 'ARABIC KIDS', EG: 'EGYPT KIDS', DE: 'KINDER' },
+  MUSIC: { AR: 'ARABIC MUSIC', NL: 'MUZIEK' },
+  DOCS: { AR: 'ARABIC DOCS', FR: 'FRANCE DOCS' },
+  CINEMA: { AR: 'ARABIC CINEMA', EG: 'EGYPT CINEMA' }
+};
+const CC_REGION = { EG: 'EG', SA: 'AR', AE: 'AR', QA: 'AR', JO: 'AR', OM: 'AR', BH: 'AR', KW: 'AR', IQ: 'AR', LY: 'AR', DZ: 'AR', MA: 'AR', TN: 'AR', SD: 'AR', YE: 'AR', PS: 'AR', SY: 'AR', LB: 'AR', FR: 'FR', DE: 'DE', NL: 'NL', PT: 'PT', ES: 'ES', IT: 'IT', TR: 'TR', UK: 'EN', US: 'EN', AR: 'AR' };
+function classify(it, type) {
+  const s = [it.name, it.group, it.series].filter(Boolean).join(' ');
+  const hasAr = /[\u0600-\u06FF]/.test(s);
+  let kind = 'GENERAL';
+  for (const [k, rx] of KIND_KEYS) { if (rx.test(s)) { kind = k; break; } }
+  let cc = '';
+  const rawcc = (it.country || '').split(';')[0].trim().toUpperCase();
+  if (rawcc && CC_REGION[rawcc]) cc = rawcc;
+  if (!cc) for (const [c, rx] of CC_KEYS) { if (rx.test(s)) { cc = c; break; } }
+  if (!cc && /arab/i.test(it.lang || '')) cc = 'AR';
+  if (!cc && hasAr) cc = 'AR';
+  if (!cc && /fre|fra/i.test(it.lang || '')) cc = 'FR';
+  const region = cc ? (CC_REGION[cc] || 'EN') : '';
+  if (kind === 'RADIO') return 'RADIO';
+  if (kind === 'QURAN') return 'AR || QURAN KARIM';
+  if (kind === 'ISLAMIC') return 'AR || ISLAMIC TV';
+  if (type === 'movie') {
+    if (region === 'EG') return 'EG || EGYPT CINEMA';
+    if (region === 'AR') return 'AR || ARABIC MOVIES';
+    if (kind === 'KIDS') return 'EN || KIDS MOVIES';
+    if (kind === 'DOCS') return 'EN || DOCUMENTARY MOVIES';
+    if (!region && kind === 'GENERAL') return 'UnCategories';
+    return 'EN || MOVIES';
+  }
+  if (type === 'series') {
+    if (region === 'EG') return 'EG || EGYPT SERIES';
+    if (region === 'AR') return 'AR || ARABIC SERIES';
+    if (kind === 'KIDS') return 'EN || KIDS SERIES';
+    if (!region && kind === 'GENERAL') return 'UnCategories';
+    return 'EN || SERIES';
+  }
+  // live
+  if (!region) { if (kind === 'GENERAL') return 'UnCategories'; return 'EN || ' + KIND_NAME[kind]; }
+  if (kind === 'GENERAL') {
+    if (region === 'AR') return 'AR || ARABIC GENERAL';
+    if (region === 'EN') return cc === 'US' ? 'US || AMERICA TV' : 'EN || ENGLISH TV';
+    return region + ' || ' + ({ FR: 'FRANCE TV', DE: 'DEUTSCH TV', NL: 'NEDERLAND TV', PT: 'PORTUGAL TV', ES: 'TDT ESPANA', IT: 'ITALIA TV', TR: 'TURK TV', EG: 'EGYPT GENERAL' }[region] || 'GENERAL');
+  }
+  const label = (KIND_LABEL[kind] && KIND_LABEL[kind][region]) || KIND_NAME[kind];
+  return region + ' || ' + label;
+}
+function ensureCat(db, name, type) {
+  let c = db.categories.find(x => x.name === name && (x.type || 'live') === type);
+  if (!c) { c = { id: db.nextId++, name, type }; db.categories.push(c); }
+  return c.id;
 }
 async function detect(url) {
   const found = []; const note = [];
@@ -95,7 +193,9 @@ async function runImport(db, src) {
   const existing = new Set(db.channels.map(c => c.url));
   let n = 0;
   for (const it of d.items.slice(0, src.limit || 300)) { if (existing.has(it.url)) continue;
-    db.channels.push({ id: db.nextId++, name: it.name, url: it.url, logo: it.logo || '', category_id: src.category_id || null, epg_id: '', enabled: true, type: it.type || src.type || 'live', src: src.id }); n++; }
+    const t = it.type || src.type || 'live';
+    const cid = src.category_id || ensureCat(db, classify(it, t), t);
+    db.channels.push({ id: db.nextId++, name: it.name, url: it.url, logo: it.logo || '', category_id: cid, epg_id: '', enabled: true, type: t, src: src.id }); n++; }
   src.last = Math.floor(Date.now() / 1000); src.count = n; src.error = ''; return d;
 }
 
@@ -178,7 +278,7 @@ async function handler(req, res) {
       if (!coll) return send(res, 404, { error: 'unknown' });
       if (rem && kind !== 'lines' && kind !== 'import' && req.method !== 'GET') return send(res, 400, { error: 'channels are managed by the shared list (CHANNELS_URL)' });
       if (req.method === 'POST') {
-        if (kind === 'channels') { if (!body.name || !okUrl(body.url)) return send(res, 400, { error: 'name and http(s) url required' }); coll.push({ id: db.nextId++, name: body.name, url: body.url, logo: body.logo || '', category_id: body.category_id || null, epg_id: body.epg_id || '', enabled: true, type: body.type || 'live', series: body.series || '', season: +body.season || 0, episode: +body.episode || 0 }); }
+        if (kind === 'channels') { if (!body.name || !okUrl(body.url)) return send(res, 400, { error: 'name and http(s) url required' }); const t = body.type || 'live'; const cid = body.category_id || ensureCat(db, classify({ name: body.name, series: body.series }, t), t); coll.push({ id: db.nextId++, name: body.name, url: body.url, logo: body.logo || '', category_id: cid, epg_id: body.epg_id || '', enabled: true, type: t, series: body.series || '', season: +body.season || 0, episode: +body.episode || 0 }); }
         else if (kind === 'categories') { if (!body.name) return send(res, 400, { error: 'name required' }); coll.push({ id: db.nextId++, name: body.name, type: body.type || 'live' }); }
         else { const days = Number(body.days); coll.push({ id: db.nextId++, username: body.username || 'u' + rnd(6), password: body.password || rnd(8), expires: days ? Math.floor(Date.now() / 1000) + days * 86400 : 0, created: Math.floor(Date.now() / 1000), max_connections: body.max_connections || 1, enabled: true, note: body.note || '' }); }
         await save(db); return send(res, 200, coll[coll.length - 1]);
