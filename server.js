@@ -15,7 +15,7 @@ async function syncRemote() { // shared channel list: {categories:[{id,name}],ch
     remote = { at: Date.now(), data: j }; } catch (e) { /* keep last good list */ }
   return remote.data;
 }
-const empty = () => ({ categories: [], channels: [], lines: [], nextId: 1 });
+const empty = () => ({ categories: [], channels: [], lines: [], sources: [], nextId: 1 });
 
 let cache = { at: 0, db: null };
 async function load() {
@@ -40,6 +40,65 @@ const readBody = req => new Promise(r => { let d = ''; req.on('data', c => d += 
 const rnd = n => crypto.randomBytes(n).toString('hex').slice(0, n);
 const okUrl = u => /^https?:\/\//i.test(u);
 
+
+// ---------- importer: any URL, auto-detect ----------
+const UA = { 'User-Agent': 'Mozilla/5.0 (compatible; Xpanel)' };
+async function getText(u, n = 600000) { const r = await fetch(u, { headers: UA, signal: AbortSignal.timeout(12000), redirect: 'follow' }); const t = await r.text(); return { status: r.status, text: t.slice(0, n), url: r.url, type: r.headers.get('content-type') || '' }; }
+function parseM3U(t, base) {
+  const out = []; let name = '', logo = '', grp = '';
+  for (let l of t.split(/\r?\n/)) { l = l.trim();
+    if (l.startsWith('#EXTINF')) { name = (l.split(',').slice(1).join(',') || '').trim(); logo = (l.match(/tvg-logo="([^"]*)"/) || [])[1] || ''; grp = (l.match(/group-title="([^"]*)"/) || [])[1] || ''; }
+    else if (l && !l.startsWith('#') && name) { let u = l; try { u = new URL(l, base).href } catch {} if (okUrl(u)) out.push({ name, url: u, logo, group: grp }); name = ''; } }
+  return out;
+}
+async function detect(url) {
+  const found = []; const note = [];
+  let u; try { u = new URL(url); } catch { return { items: [], note: 'الرابط مش صحيح' }; }
+  const host = u.hostname.replace(/^www\./, '');
+  if (/(^|\.)(youtube\.com|youtu\.be)$/.test(host)) return { items: [], note: 'روابط يوتيوب مش بتشتغل جوه برامج IPTV (مفيش رابط بث مباشر). استخدم رابط M3U/m3u8 رسمي من نفس الجهة أو قناتها على موقعها.' };
+  if (host === 'archive.org') {
+    const id = (u.pathname.match(/^\/(?:details|download)\/([^/?#]+)/) || [])[1];
+    if (!id) return { items: [], note: 'رابط Internet Archive لازم يبقى /details/اسم' };
+    const meta = await (await fetch('https://archive.org/metadata/' + id, { headers: UA, signal: AbortSignal.timeout(12000) })).json();
+    const ids = [];
+    if (meta.metadata && meta.metadata.mediatype === 'collection') {
+      const q = encodeURIComponent('collection:' + id + ' AND mediatype:movies');
+      const r = await (await fetch('https://archive.org/advancedsearch.php?q=' + q + '&fl[]=identifier&fl[]=title&sort[]=downloads+desc&rows=25&output=json', { headers: UA, signal: AbortSignal.timeout(12000) })).json();
+      for (const d of r.response.docs) ids.push([d.identifier, d.title]);
+    } else ids.push([id, meta.metadata && meta.metadata.title]);
+    await Promise.all(ids.map(async ([i, title]) => { try {
+      const m = i === id ? meta : await (await fetch('https://archive.org/metadata/' + i, { headers: UA, signal: AbortSignal.timeout(12000) })).json();
+      const f = (m.files || []).filter(f => /\.mp4$/i.test(f.name) && f.source !== 'derivative' || /\.mp4$/i.test(f.name)).sort((a, b) => (+b.size || 0) - (+a.size || 0))[0];
+      if (f) found.push({ name: String(title || i).slice(0, 120), url: 'https://archive.org/download/' + i + '/' + encodeURIComponent(f.name), logo: 'https://archive.org/services/img/' + i, type: 'movie' }); } catch {} }));
+    return { items: found, note: found.length ? '' : 'مفيش ملفات فيديو في الصفحة دي' };
+  }
+  let r; try { r = await getText(url); } catch (e) { return { items: [], note: 'الموقع مردّش: ' + e.message }; }
+  if (r.status >= 400) return { items: [], note: 'الموقع رجّع خطأ ' + r.status };
+  const t = r.text.trimStart();
+  if (t.startsWith('#EXTM3U')) {
+    if (/#EXT-X-(STREAM-INF|TARGETDURATION)/.test(t)) return { items: [{ name: u.pathname.split('/').filter(Boolean).slice(-2, -1)[0] || host, url: r.url, logo: '' }], note: '' };
+    const items = parseM3U(t, r.url); return { items, note: items.length ? '' : 'القايمة فاضية' };
+  }
+  const urls = new Set(); const rx = /https?:\\?\/\\?\/[^\s"'<>\\)]+?\.(?:m3u8|m3u|mp4)(?:\?[^\s"'<>\\)]*)?/gi; let m;
+  while ((m = rx.exec(r.text))) urls.add(m[0].replace(/\\\//g, '/'));
+  const title = (r.text.match(/<title[^>]*>([^<]{1,100})/i) || [])[1] || host;
+  let i = 0; for (const x of urls) { if (i >= 30) break; i++;
+    if (/\.m3u(\?|$)/i.test(x)) { try { const p = await getText(x); parseM3U(p.text, x).slice(0, 200).forEach(e => found.push(e)); } catch {} }
+    else found.push({ name: urls.size > 1 ? title.trim() + ' ' + i : title.trim(), url: x, logo: '', type: /\.mp4/i.test(x) ? 'movie' : 'live' }); }
+  return { items: found, note: found.length ? '' : 'مفيش رابط بث (m3u8/M3U/mp4) ظاهر في الصفحة دي. الصفحة غالباً بتبني البث بجافاسكربت؛ هات رابط القايمة أو m3u8 من الجهة الرسمية.' };
+}
+async function runImport(db, src) {
+  const d = await detect(src.url);
+  const old = db.channels.filter(c => c.src === src.id);
+  if (!d.items.length) { src.last = Math.floor(Date.now() / 1000); src.error = d.note || 'مفيش حاجة'; return d; }
+  db.channels = db.channels.filter(c => c.src !== src.id);
+  const existing = new Set(db.channels.map(c => c.url));
+  let n = 0;
+  for (const it of d.items.slice(0, src.limit || 300)) { if (existing.has(it.url)) continue;
+    db.channels.push({ id: db.nextId++, name: it.name, url: it.url, logo: it.logo || '', category_id: src.category_id || null, epg_id: '', enabled: true, type: it.type || src.type || 'live', src: src.id }); n++; }
+  src.last = Math.floor(Date.now() / 1000); src.count = n; src.error = ''; return d;
+}
+
 function findLine(db, u, p) { return db.lines.find(l => l.username === u && l.password === p); }
 function lineActive(l) { return l.enabled !== false && (!l.expires || l.expires * 1000 > Date.now()); }
 function origin(req) { const h = req.headers; return (h['x-forwarded-proto'] || 'http') + '://' + (h['x-forwarded-host'] || h.host); }
@@ -55,7 +114,7 @@ const liveStream = (c, i, base, l) => ({ num: i + 1, name: c.name, stream_type: 
 
 function m3u(db, base, l) {
   let out = '#EXTM3U\n';
-  for (const c of db.channels.filter(c => c.enabled !== false)) {
+  for (const c of db.channels.filter(c => c.enabled !== false && (c.type || 'live') === 'live')) {
     const cat = db.categories.find(x => x.id === c.category_id);
     out += `#EXTINF:-1 tvg-id="${c.epg_id || ''}" tvg-name="${c.name}" tvg-logo="${c.logo || ''}" group-title="${cat ? cat.name : ''}",${c.name}\n${base}/live/${l.username}/${l.password}/${c.id}.ts\n`;
   }
@@ -70,6 +129,7 @@ async function handler(req, res) {
     if (path === '/admin') return send(res, 200, ADMIN_HTML, 'text/html');
     const db = await load();
     const rem = await syncRemote(); if (rem) { db.categories = rem.categories; db.channels = rem.channels; }
+    if (path === '/cron') { const now = Math.floor(Date.now() / 1000); let n = 0; for (const src of db.sources || []) if (now - (src.last || 0) > 6 * 3600) { try { await runImport(db, src); n++; } catch (e) { src.error = String(e); } } if (n) await save(db); return send(res, 200, { refreshed: n }); }
     // ---- Xtream player API ----
     if (path === '/player_api.php' || path === '/get.php' || path === '/panel_api.php') {
       const l = findLine(db, q.get('username'), q.get('password'));
@@ -78,14 +138,22 @@ async function handler(req, res) {
       const a = q.get('action');
       if (!a) return send(res, 200, userInfo(l, req));
       if (!lineActive(l)) return send(res, 200, []);
-      const live = db.channels.filter(c => c.enabled !== false);
-      if (a === 'get_live_categories') return send(res, 200, db.categories.map(c => ({ category_id: String(c.id), category_name: c.name, parent_id: 0 })));
+      const all = db.channels.filter(c => c.enabled !== false); const live = all.filter(c => (c.type || 'live') === 'live'); const movies = all.filter(c => c.type === 'movie'); const eps = all.filter(c => c.type === 'series');
+      const catT = t => db.categories.filter(c => (c.type || 'live') === t);
+      if (a === 'get_vod_categories') return send(res, 200, catT('movie').map(c => ({ category_id: String(c.id), category_name: c.name, parent_id: 0 })));
+      if (a === 'get_vod_streams') { const cid = q.get('category_id'); return send(res, 200, movies.filter(c => !cid || String(c.category_id) === cid).map((c, i) => ({ num: i + 1, name: c.name, stream_type: 'movie', stream_id: c.id, stream_icon: c.logo || '', rating: '0', added: '0', category_id: String(c.category_id || ''), container_extension: 'mp4', custom_sid: '', direct_source: '' }))); }
+      if (a === 'get_vod_info') { const c = movies.find(x => String(x.id) === q.get('vod_id')); if (!c) return send(res, 200, []); return send(res, 200, { info: { name: c.name, movie_image: c.logo || '', plot: c.plot || '', genre: '', releasedate: '', rating: '0', duration: '' }, movie_data: { stream_id: c.id, name: c.name, added: '0', category_id: String(c.category_id || ''), container_extension: 'mp4', custom_sid: '', direct_source: '' } }); }
+      const groups = () => { const g = new Map(); for (const e of eps) { const k = (e.series || e.name) + '|' + (e.category_id || ''); if (!g.has(k)) g.set(k, { id: e.id, name: e.series || e.name, logo: e.logo, cat: e.category_id, list: [] }); g.get(k).list.push(e); } return [...g.values()]; };
+      if (a === 'get_series_categories') return send(res, 200, catT('series').map(c => ({ category_id: String(c.id), category_name: c.name, parent_id: 0 })));
+      if (a === 'get_series') { const cid = q.get('category_id'); return send(res, 200, groups().filter(g => !cid || String(g.cat) === cid).map((g, i) => ({ num: i + 1, name: g.name, series_id: g.id, cover: g.logo || '', plot: '', cast: '', director: '', genre: '', releaseDate: '', last_modified: '0', rating: '0', rating_5based: 0, backdrop_path: [], youtube_trailer: '', episode_run_time: '', category_id: String(g.cat || '') }))); }
+      if (a === 'get_series_info') { const g = groups().find(x => String(x.id) === q.get('series_id')); if (!g) return send(res, 200, []); const seasons = {}; for (const e of g.list) (seasons[e.season || 1] = seasons[e.season || 1] || []).push(e); const episodes = {}; for (const k of Object.keys(seasons)) episodes[k] = seasons[k].sort((a, b) => (a.episode || 0) - (b.episode || 0)).map((e, i) => ({ id: String(e.id), episode_num: e.episode || i + 1, title: e.name, container_extension: 'mp4', info: { movie_image: e.logo || '' }, custom_sid: '', added: '0', season: +k, direct_source: '' })); return send(res, 200, { seasons: Object.keys(seasons).map(k => ({ season_number: +k, name: 'Season ' + k, episode_count: String(seasons[k].length), cover: g.logo || '' })), info: { name: g.name, cover: g.logo || '', plot: '', category_id: String(g.cat || '') }, episodes }); }
+      if (a === 'get_live_categories') return send(res, 200, catT('live').map(c => ({ category_id: String(c.id), category_name: c.name, parent_id: 0 })));
       if (a === 'get_live_streams') { const cid = q.get('category_id'); return send(res, 200, live.filter(c => !cid || String(c.category_id) === cid).map((c, i) => liveStream(c, i))); }
       if (a === 'get_short_epg' || a === 'get_simple_data_table') return send(res, 200, { epg_listings: [] });
       return send(res, 200, []); // vod / series not supported (empty lists)
     }
-    let m = path.match(/^\/(?:live\/)?([^/]+)\/([^/]+)\/(\d+)(?:\.\w+)?$/);
-    if (m && (path.startsWith('/live/') || !path.startsWith('/api/'))) {
+    let m = path.match(/^\/(?:live\/|movie\/|series\/)?([^/]+)\/([^/]+)\/(\d+)(?:\.\w+)?$/);
+    if (m && !path.startsWith('/api/')) {
       const l = findLine(db, m[1], m[2]); const c = db.channels.find(c => String(c.id) === m[3]);
       if (!l || !lineActive(l) || !c || c.enabled === false) return send(res, 403, 'Forbidden', 'text/plain');
       res.writeHead(302, { Location: c.url }); return res.end();
@@ -96,12 +164,22 @@ async function handler(req, res) {
       const body = req.method === 'GET' ? {} : await readBody(req);
       const [, , kind, id] = path.split('/');
       if (req.method === 'GET' && kind === 'all') return send(res, 200, Object.assign({}, db, { managed: !!rem }));
+      if (kind === 'import' && req.method === 'POST') {
+        if (rem) return send(res, 400, { error: 'managed by shared list' });
+        if (!okUrl(body.url)) return send(res, 400, { error: 'ضع رابط http/https' });
+        db.sources = db.sources || []; const src = { id: db.nextId++, url: body.url, category_id: body.category_id || null, type: body.type || '', last: 0 };
+        let d; try { d = await runImport(db, src); } catch (e) { d = { items: [], note: String(e) }; src.error = d.note; }
+        if (d.items.length) { db.sources.push(src); await save(db); }
+        return send(res, 200, { imported: src.count || 0, found: d.items.length, note: d.note || '', source: d.items.length ? src.id : null });
+      }
+      if (kind === 'sources' && req.method === 'POST' && id) { const src = (db.sources || []).find(x => String(x.id) === id); if (!src) return send(res, 404, { error: 'not found' }); const d = await runImport(db, src); await save(db); return send(res, 200, { imported: src.count || 0, note: d.note || '' }); }
+      if (kind === 'sources' && req.method === 'DELETE') { const src = (db.sources || []).find(x => String(x.id) === id); db.sources = (db.sources || []).filter(x => String(x.id) !== id); db.channels = db.channels.filter(c => String(c.src) !== id); await save(db); return send(res, 200, { ok: true }); }
       const coll = { categories: db.categories, channels: db.channels, lines: db.lines }[kind];
       if (!coll) return send(res, 404, { error: 'unknown' });
-      if (rem && kind !== 'lines' && req.method !== 'GET') return send(res, 400, { error: 'channels are managed by the shared list (CHANNELS_URL)' });
+      if (rem && kind !== 'lines' && kind !== 'import' && req.method !== 'GET') return send(res, 400, { error: 'channels are managed by the shared list (CHANNELS_URL)' });
       if (req.method === 'POST') {
-        if (kind === 'channels') { if (!body.name || !okUrl(body.url)) return send(res, 400, { error: 'name and http(s) url required' }); coll.push({ id: db.nextId++, name: body.name, url: body.url, logo: body.logo || '', category_id: body.category_id || null, epg_id: body.epg_id || '', enabled: true }); }
-        else if (kind === 'categories') { if (!body.name) return send(res, 400, { error: 'name required' }); coll.push({ id: db.nextId++, name: body.name }); }
+        if (kind === 'channels') { if (!body.name || !okUrl(body.url)) return send(res, 400, { error: 'name and http(s) url required' }); coll.push({ id: db.nextId++, name: body.name, url: body.url, logo: body.logo || '', category_id: body.category_id || null, epg_id: body.epg_id || '', enabled: true, type: body.type || 'live', series: body.series || '', season: +body.season || 0, episode: +body.episode || 0 }); }
+        else if (kind === 'categories') { if (!body.name) return send(res, 400, { error: 'name required' }); coll.push({ id: db.nextId++, name: body.name, type: body.type || 'live' }); }
         else { const days = Number(body.days); coll.push({ id: db.nextId++, username: body.username || 'u' + rnd(6), password: body.password || rnd(8), expires: days ? Math.floor(Date.now() / 1000) + days * 86400 : 0, created: Math.floor(Date.now() / 1000), max_connections: body.max_connections || 1, enabled: true, note: body.note || '' }); }
         await save(db); return send(res, 200, coll[coll.length - 1]);
       }
@@ -149,7 +227,7 @@ else h+='<div class="card"><input id="chn" placeholder="اسم القناة"><in
 DB.channels.forEach(function(c){h+='<div class="card'+(c.enabled===false?' off':'')+'"><div class="row"><b>'+esc(c.name)+'</b><small>#'+c.id+'</small></div><div class="v">'+esc(c.url)+'</div>'+(managed?'':'<div class="row"><button class="g" onclick="toggleCh('+c.id+','+(c.enabled===false)+')">'+(c.enabled===false?'تشغيل':'إيقاف')+'</button><button class="r" onclick="del(\\'channels\\','+c.id+')">حذف</button></div>')+'</div>'});
 if(!managed){h+='<h2>الأقسام</h2><div class="card"><div class="row"><input id="cn" placeholder="اسم القسم" style="flex:1"><button onclick="addCat()">إضافة</button></div>'+DB.categories.map(function(c){return '<div class="row"><span class="v">'+esc(c.name)+'</span><button class="r" onclick="del(\\'categories\\','+c.id+')">حذف</button></div>'}).join('')+'</div>'}
 h+='<p><button class="g" onclick="sessionStorage.removeItem(\\'pw\\');location.reload()">خروج</button></p>';
-$('#app').innerHTML=h}
+$('#app').innerHTML=h;extra()}
 function done(r){if(r&&r.error)alert(r.error);load()}
 function addLine(){api('POST','lines',{username:$('#lu').value,password:$('#lp').value,days:$('#ld').value,note:$('#ln').value}).then(done)}
 function addCh(){api('POST','channels',{name:$('#chn').value,url:$('#chu').value,logo:$('#chl').value,category_id:+$('#chc').value||null}).then(done)}
@@ -158,6 +236,22 @@ function del(k,id){if(confirm('تأكيد الحذف؟'))api('DELETE',k+'/'+id).
 function toggleLine(id,on){api('PUT','lines/'+id,{enabled:on}).then(done)}
 function toggleCh(id,on){api('PUT','channels/'+id,{enabled:on}).then(done)}
 function extend(id,d){var l=DB.lines.filter(function(x){return x.id==id})[0];var base=Math.max(l.expires||0,Math.floor(Date.now()/1000));api('PUT','lines/'+id,{expires:base+d*86400}).then(done)}
+
+var TN={live:"بث مباشر",movie:"أفلام",series:"مسلسلات"};
+function opts(t){return "<option value=\\"\\">بدون قسم</option>"+DB.categories.filter(function(c){return !t||(c.type||"live")==t}).map(function(c){return "<option value=\\""+c.id+"\\">"+esc(c.name)+"</option>"}).join("")}
+function extra(){
+var h="<h2>استيراد من رابط</h2><div class=\\"card\\"><div class=\\"v\\" style=\\"color:#fbbf24;font-family:inherit;direction:rtl\\">⚠️ مصادر رسمية وقانونية فقط (قنوات مجانية رسمية، Internet Archive، قوايم المصدر الرسمي). ممنوع أي بث مقرصن أو إعادة بث قنوات مدفوعة.</div>"
++"<input id=\\"iu\\" placeholder=\\"الصق أي رابط: M3U / m3u8 / صفحة موقع رسمي / Internet Archive\\" style=\\"direction:ltr\\"><select id=\\"ic\\">"+opts("")+"</select>"
++"<select id=\\"it\\"><option value=\\"\\">النوع تلقائي</option><option value=\\"live\\">بث مباشر</option><option value=\\"movie\\">أفلام</option><option value=\\"series\\">مسلسلات</option></select><button onclick=\\"doImport()\\">استيراد</button><div id=\\"im\\"></div><small>بيتحدّث تلقائي كل يوم.</small></div>";
+h+="<h2>المصادر المستوردة</h2>"+((DB.sources||[]).length?(DB.sources||[]).map(function(x){return "<div class=\\"card\\"><div class=\\"v\\">"+esc(x.url)+"</div><small>"+(x.count||0)+" عنصر"+(x.error?" - "+esc(x.error):"")+"</small><div class=\\"row\\"><button class=\\"g\\" onclick=\\"refSrc("+x.id+")\\">تحديث</button><button class=\\"r\\" onclick=\\"del(\\'sources\\',"+x.id+")\\">حذف</button></div></div>"}).join(""):"<div class=\\"card\\"><small>لسه مفيش</small></div>");
+h+="<h2>إضافة يدوية (فيلم / حلقة مسلسل)</h2><div class=\\"card\\"><input id=\\"mn\\" placeholder=\\"الاسم\\"><input id=\\"mu\\" placeholder=\\"رابط mp4 / m3u8 رسمي\\" style=\\"direction:ltr\\"><select id=\\"mt\\" onchange=\\"document.getElementById(\\'ms\\').style.display=this.value==\\'series\\'?\\'block\\':\\'none\\'\\"><option value=\\"movie\\">فيلم</option><option value=\\"series\\">حلقة مسلسل</option><option value=\\"live\\">بث مباشر</option></select><select id=\\"mc\\">"+opts("")+"</select>"
++"<div id=\\"ms\\" style=\\"display:none\\"><input id=\\"msn\\" placeholder=\\"اسم المسلسل\\"><input id=\\"mse\\" type=\\"number\\" placeholder=\\"رقم الموسم\\"><input id=\\"mep\\" type=\\"number\\" placeholder=\\"رقم الحلقة\\"></div><button onclick=\\"addManual()\\">إضافة</button></div>";
+h+="<h2>قسم جديد</h2><div class=\\"card\\"><input id=\\"xn\\" placeholder=\\"اسم القسم (مع إيموجي)\\"><select id=\\"xt\\"><option value=\\"live\\">بث مباشر</option><option value=\\"movie\\">أفلام</option><option value=\\"series\\">مسلسلات</option></select><button onclick=\\"addCat2()\\">إضافة قسم</button></div>";
+document.getElementById("app").insertAdjacentHTML("beforeend",h)}
+function doImport(){var m=document.getElementById("im");m.textContent="بيستورد... (ممكن ياخد دقيقة)";api("POST","import",{url:$("#iu").value,category_id:+$("#ic").value||null,type:$("#it").value}).then(function(r){if(r.error){m.textContent=r.error;return}if(!r.found){m.textContent=r.note||"مفيش حاجة تتستورد";return}load()})}
+function refSrc(id){api("POST","sources/"+id).then(function(r){alert(r.note||("تم: "+r.imported));load()})}
+function addManual(){api("POST","channels",{name:$("#mn").value,url:$("#mu").value,type:$("#mt").value,category_id:+$("#mc").value||null,series:$("#msn").value,season:$("#mse").value,episode:$("#mep").value}).then(done)}
+function addCat2(){api("POST","categories",{name:$("#xn").value,type:$("#xt").value}).then(done)}
 if(PW)load();
 </script></html>
 `;
