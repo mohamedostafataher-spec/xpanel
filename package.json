@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "dependencies": {
     "@sparticuz/chromium": "^158.0.0",
+    "nodemailer": "^10.6.3",
     "puppeteer-core": "^26.0.0"
   },
   "private": true
