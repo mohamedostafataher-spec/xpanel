@@ -90,7 +90,8 @@ async function renderCapture(pageUrl) {
 function parseM3U(t, base) {
   const out = []; let name = '', logo = '', grp = '', cc = '', lang = '';
   for (let l of t.split(/\r?\n/)) { l = l.trim();
-    if (l.startsWith('#EXTINF')) { name = (l.split(',').slice(1).join(',') || '').trim(); logo = (l.match(/tvg-logo="([^"]*)"/) || [])[1] || ''; grp = (l.match(/group-title="([^"]*)"/) || [])[1] || ''; cc = (l.match(/tvg-country="([^"]*)"/) || [])[1] || ''; lang = (l.match(/tvg-language="([^"]*)"/) || [])[1] || ''; }
+    if (l.startsWith('#EXTINF')) { name = (l.split(',').slice(1).join(',') || '').trim(); logo = (l.match(/tvg-logo="([^"]*)"/) || [])[1] || ''; grp = (l.match(/group-title="([^"]*)"/) || [])[1] || ''; cc = (l.match(/tvg-country="([^"]*)"/) || [])[1] || ''; lang = (l.match(/tvg-language="([^"]*)"/) || [])[1] || '';
+      if (!cc) { const idm = l.match(/tvg-id="[^"]*\.([A-Za-z]{2})@/); if (idm) cc = idm[1].toUpperCase(); } }
     else if (l && !l.startsWith('#') && name) { let u = l; try { u = new URL(l, base).href } catch {} if (okUrl(u)) out.push({ name, url: u, logo, group: grp, country: cc, lang }); name = ''; } }
   return out;
 }
@@ -199,6 +200,14 @@ async function detect(url) {
   const refused = policyRefusal(host);
   if (refused) return { items: [], note: refused };
   if (/(^|\.)(youtube\.com|youtu\.be)$/.test(host)) return { items: [], note: 'روابط يوتيوب مش بتشتغل جوه برامج IPTV (مفيش رابط بث مباشر). استخدم رابط M3U/m3u8 رسمي من نفس الجهة أو قناتها على موقعها.' };
+  if (host === 'iptv-org.github.io') { // فهرس iptv-org العالمي +11 ألف قناة: تقيل على اللوحة، فبنستورد قايمة القنوات العربية بدله
+    const big = /\/iptv\/index\.m3u$/i.test(u.pathname);
+    const target = big ? 'https://iptv-org.github.io/iptv/languages/ara.m3u' : url;
+    const rr = await getText(target, 4000000);
+    if (rr.status >= 400) return { items: [], note: 'iptv-org رجّع خطأ ' + rr.status };
+    const items = dropPaid(parseM3U(rr.text, rr.url));
+    return { items, note: big ? 'فهرس iptv-org العالمي فيه أكتر من 11 ألف قناة (تقيل على اللوحة)، فاستوردت قايمة القنوات العربية languages/ara.m3u بدله: ' + items.length + ' قناة. عايز مصر بس؟ استخدم countries/eg.m3u، أو أي دولة/قسم من نفس الموقع.' : (items.length ? '' : 'القايمة فاضية') };
+  }
   if (host === 'archive.org') {
     const id = (u.pathname.match(/^\/(?:details|download)\/([^/?#]+)/) || [])[1];
     if (!id) return { items: [], note: 'رابط Internet Archive لازم يبقى /details/اسم' };
@@ -215,7 +224,7 @@ async function detect(url) {
       if (f) found.push({ name: String(title || i).slice(0, 120), url: 'https://archive.org/download/' + i + '/' + encodeURIComponent(f.name), logo: 'https://archive.org/services/img/' + i, type: 'movie' }); } catch {} }));
     return { items: found, note: found.length ? '' : 'مفيش ملفات فيديو في الصفحة دي' };
   }
-  let r; try { r = await getText(url); } catch (e) { return { items: [], note: 'الموقع مردّش: ' + e.message }; }
+  let r; try { r = await getText(url, 4000000); } catch (e) { return { items: [], note: 'الموقع مردّش: ' + e.message }; }
   if (r.status === 403) {
     // حماية ضد البوتات غالباً: جرّب بمتصفح حقيقي
     let cap = []; try { cap = await renderCapture(r.url); } catch {}
@@ -228,7 +237,9 @@ async function detect(url) {
   const t = r.text.trimStart();
   if (t.startsWith('#EXTM3U')) {
     if (/#EXT-X-(STREAM-INF|TARGETDURATION)/.test(t)) return { items: [{ name: u.pathname.split('/').filter(Boolean).slice(-2, -1)[0] || host, url: r.url, logo: '' }], note: '' };
-    const items = parseM3U(t, r.url); return { items, note: items.length ? '' : 'القايمة فاضية' };
+    const items = parseM3U(t, r.url);
+    if (items.length > 2000) return { items: [], note: 'القايمة دي فيها ' + items.length + ' قناة — كبيرة أوي على اللوحة. استخدم قايمة قسم أو دولة أصغر، مثال: https://iptv-org.github.io/iptv/countries/eg.m3u' };
+    return { items, note: items.length ? '' : 'القايمة فاضية' };
   }
   const urls = new Set(); const rx = /https?:\\?\/\\?\/[^\s"'<>\\)]+?\.(?:m3u8|m3u|mp4)(?:\?[^\s"'<>\\)]*)?/gi; let m;
   while ((m = rx.exec(r.text))) urls.add(m[0].replace(/\\\//g, '/'));
@@ -254,7 +265,7 @@ async function runImport(db, src) {
   db.channels = db.channels.filter(c => c.src !== src.id);
   const existing = new Set(db.channels.map(c => c.url));
   let n = 0;
-  for (const it of d.items.slice(0, src.limit || 300)) { if (existing.has(it.url)) continue;
+  for (const it of d.items.slice(0, Math.min(src.limit || 500, 1000))) { if (existing.has(it.url)) continue;
     const t = it.type || src.type || 'live';
     const cid = src.category_id || ensureCat(db, classify(it, t), t);
     db.channels.push({ id: db.nextId++, name: it.name, url: it.url, logo: it.logo || '', category_id: cid, epg_id: '', enabled: true, type: t, src: src.id }); n++; }
@@ -459,7 +470,26 @@ async function handler(req, res) {
       if (!coll) return send(res, 404, { error: 'unknown' });
       if (rem && kind !== 'lines' && kind !== 'import' && req.method !== 'GET') return send(res, 400, { error: 'channels are managed by the shared list (CHANNELS_URL)' });
       if (req.method === 'POST') {
-        if (kind === 'channels') { if (!body.name || !okUrl(body.url)) return send(res, 400, { error: 'name and http(s) url required' }); const t = body.type || 'live'; const cid = body.category_id || ensureCat(db, classify({ name: body.name, series: body.series }, t), t); coll.push({ id: db.nextId++, name: body.name, url: body.url, logo: body.logo || '', category_id: cid, epg_id: body.epg_id || '', enabled: true, type: t, series: body.series || '', season: +body.season || 0, episode: +body.episode || 0 }); }
+        if (kind === 'channels') {
+          const u0 = String(body.url || '').trim();
+          if (!okUrl(u0)) return send(res, 400, { error: 'name and http(s) url required' });
+          const isList = /\.m3u(\?|$)/i.test(u0), direct = /\.(m3u8|mp4|ts|mpd|m4v|mkv|webm)(\?|$)/i.test(u0);
+          if (isList || !direct) { // لصق قايمة أو صفحة في خانة القناة: نحلها ونستوردها بدل ما نرفضها
+            let d; try { d = await detect(u0); } catch (e) { d = { items: [], note: String(e) }; }
+            const found = (d && d.items) || [];
+            if (found.length === 1 && body.name) { const it = found[0]; const t = body.type || it.type || 'live';
+              const cid = body.category_id || ensureCat(db, classify({ name: body.name, series: body.series, country: it.country, group: it.group, lang: it.lang }, t), t);
+              coll.push({ id: db.nextId++, name: body.name, url: it.url, logo: body.logo || it.logo || '', category_id: cid, epg_id: '', enabled: true, type: t, series: body.series || '', season: +body.season || 0, episode: +body.episode || 0 });
+              await save(db); return send(res, 200, coll[coll.length - 1]); }
+            if (found.length > 1) { db.sources = db.sources || [];
+              const src = { id: db.nextId++, url: u0, category_id: body.category_id || null, type: body.type || '', last: 0 };
+              let r2; try { r2 = await runImport(db, src); } catch (e) { r2 = { items: [], note: String(e) }; src.error = r2.note; }
+              if (r2.items.length) { db.sources.push(src); await save(db); }
+              return send(res, 200, { imported: src.count || 0, found: r2.items.length, note: r2.note || '', source: r2.items.length ? src.id : null, playlist: true }); }
+            return send(res, 400, { error: (d && d.note) || 'مفيش رابط بث اتلاقى في اللينك ده' });
+          }
+          if (!body.name) return send(res, 400, { error: 'اكتب اسم القناة الأول' });
+          const t = body.type || 'live'; const cid = body.category_id || ensureCat(db, classify({ name: body.name, series: body.series }, t), t); coll.push({ id: db.nextId++, name: body.name, url: u0, logo: body.logo || '', category_id: cid, epg_id: body.epg_id || '', enabled: true, type: t, series: body.series || '', season: +body.season || 0, episode: +body.episode || 0 }); }
         else if (kind === 'categories') { if (!body.name) return send(res, 400, { error: 'name required' }); coll.push({ id: db.nextId++, name: body.name, type: body.type || 'live' }); }
         else { const days = Number(body.days); coll.push({ id: db.nextId++, username: body.username || 'u' + rnd(6), password: body.password || rnd(8), expires: days ? Math.floor(Date.now() / 1000) + days * 86400 : 0, created: Math.floor(Date.now() / 1000), max_connections: body.max_connections || 1, enabled: true, note: body.note || '' }); }
         await save(db); return send(res, 200, coll[coll.length - 1]);
@@ -515,7 +545,7 @@ h+='<p><button class="g" onclick="sessionStorage.removeItem(\\'pw\\');location.r
 $('#app').innerHTML=h;extra()}
 function done(r){if(r&&r.error)alert(r.error);load()}
 function addLine(){api('POST','lines',{username:$('#lu').value,password:$('#lp').value,days:$('#ld').value,note:$('#ln').value}).then(done)}
-function addCh(){api('POST','channels',{name:$('#chn').value,url:$('#chu').value,logo:$('#chl').value,category_id:+$('#chc').value||null}).then(done)}
+function addCh(){var u=$('#chu').value.trim(),n=$('#chn').value.trim();if(u&&/\\.m3u(\\?|$)/i.test(u)&&!n){if(!confirm('الرابط ده قايمة قنوات كاملة (M3U) مش قناة واحدة. أستوردها كلها؟'))return;$('#im').textContent='بيستورد... ممكن ياخد شوية';api('POST','import',{url:u,category_id:+$('#chc').value||null}).then(function(r){if(r.error){alert(r.error);return}alert((r.imported||0)+' قناة اتضافت'+(r.note?'\\n'+r.note:''));load()});return}api('POST','channels',{name:n,url:u,logo:$('#chl').value,category_id:+$('#chc').value||null}).then(function(r){if(r&&r.imported){alert((r.imported||0)+' قناة اتضافت من القايمة'+(r.note?'\\n'+r.note:''));return load()}done(r)})}
 function addCat(){api('POST','categories',{name:$('#cn').value}).then(done)}
 function del(k,id){if(confirm('تأكيد الحذف؟'))api('DELETE',k+'/'+id).then(done)}
 function toggleLine(id,on){api('PUT','lines/'+id,{enabled:on}).then(done)}
@@ -531,12 +561,13 @@ function opts(t){return "<option value=\\"\\">بدون قسم</option>"+DB.categ
 function extra(){
 var h="<h2>استيراد من رابط</h2><div class=\\"card\\"><div class=\\"v\\" style=\\"color:#fbbf24;font-family:inherit;direction:rtl\\">⚠️ مصادر رسمية وقانونية فقط (قنوات مجانية رسمية، Internet Archive، قوايم المصدر الرسمي). ممنوع أي بث مقرصن أو إعادة بث قنوات مدفوعة.</div>"
 +"<input id=\\"iu\\" placeholder=\\"الصق أي رابط: M3U / m3u8 / صفحة موقع رسمي / Internet Archive\\" style=\\"direction:ltr\\"><select id=\\"ic\\">"+opts("")+"</select>"
-+"<select id=\\"it\\"><option value=\\"\\">النوع تلقائي</option><option value=\\"live\\">بث مباشر</option><option value=\\"movie\\">أفلام</option><option value=\\"series\\">مسلسلات</option></select><button onclick=\\"doImport()\\">استيراد</button><div id=\\"im\\"></div><small>بيتحدّث تلقائي كل يوم.</small></div>";
++"<select id=\\"it\\"><option value=\\"\\">النوع تلقائي</option><option value=\\"live\\">بث مباشر</option><option value=\\"movie\\">أفلام</option><option value=\\"series\\">مسلسلات</option></select><button onclick=\\"doImport()\\">استيراد</button><div id=\\"im\\"></div><div class=\\"row\\" style=\\"margin-top:6px\\"><small>قوايم جاهزة (iptv-org):</small><button class=\\"g\\" onclick=\\"pickImp(0)\\">مصر</button><button class=\\"g\\" onclick=\\"pickImp(1)\\">عربي</button></div><small>الفهرس العالمي بيتبدل تلقائي بقايمة عربي لأنه +11 ألف قناة. بيتحدّث تلقائي كل يوم.</small></div>";
 h+="<h2>المصادر المستوردة</h2>"+((DB.sources||[]).length?'<div class="row"><button class="g" onclick="selAll(\\'sources\\',true)">تحديد الكل</button><button class="r" onclick="bulkDel(\\'sources\\')">حذف المحدد</button></div>'+(DB.sources||[]).map(function(x){return "<div class=\\"card\\"><div class=\\"row\\"><input type='checkbox' data-sel='sources' value='"+x.id+"'></div><div class=\\"v\\">"+esc(x.url)+"</div><small>"+(x.count||0)+" عنصر"+(x.error?" - "+esc(x.error):"")+"</small><div class=\\"row\\"><button class=\\"g\\" onclick=\\"refSrc("+x.id+")\\">تحديث</button><button class=\\"r\\" onclick=\\"del(\\'sources\\',"+x.id+")\\">حذف</button></div></div>"}).join(""):"<div class=\\"card\\"><small>لسه مفيش</small></div>");
 h+="<h2>إضافة يدوية (فيلم / حلقة مسلسل)</h2><div class=\\"card\\"><input id=\\"mn\\" placeholder=\\"الاسم\\"><input id=\\"mu\\" placeholder=\\"رابط mp4 / m3u8 رسمي\\" style=\\"direction:ltr\\"><select id=\\"mt\\" onchange=\\"document.getElementById(\\'ms\\').style.display=this.value==\\'series\\'?\\'block\\':\\'none\\'\\"><option value=\\"movie\\">فيلم</option><option value=\\"series\\">حلقة مسلسل</option><option value=\\"live\\">بث مباشر</option></select><select id=\\"mc\\">"+opts("")+"</select>"
 +"<div id=\\"ms\\" style=\\"display:none\\"><input id=\\"msn\\" placeholder=\\"اسم المسلسل\\"><input id=\\"mse\\" type=\\"number\\" placeholder=\\"رقم الموسم\\"><input id=\\"mep\\" type=\\"number\\" placeholder=\\"رقم الحلقة\\"></div><button onclick=\\"addManual()\\">إضافة</button></div>";
 h+="<h2>قسم جديد</h2><div class=\\"card\\"><input id=\\"xn\\" placeholder=\\"اسم القسم (مع إيموجي)\\"><select id=\\"xt\\"><option value=\\"live\\">بث مباشر</option><option value=\\"movie\\">أفلام</option><option value=\\"series\\">مسلسلات</option></select><button onclick=\\"addCat2()\\">إضافة قسم</button></div>";
 document.getElementById("app").insertAdjacentHTML("beforeend",h)}
+function pickImp(i){var u=['https://iptv-org.github.io/iptv/countries/eg.m3u','https://iptv-org.github.io/iptv/languages/ara.m3u'][i];document.getElementById('iu').value=u}
 function doImport(){var m=document.getElementById("im");m.textContent="بيستورد... (ممكن ياخد دقيقة)";api("POST","import",{url:$("#iu").value,category_id:+$("#ic").value||null,type:$("#it").value}).then(function(r){if(r.error){m.textContent=r.error;return}if(!r.found){m.textContent=r.note||"مفيش حاجة تتستورد";return}load()})}
 function refSrc(id){api("POST","sources/"+id).then(function(r){alert(r.note||("تم: "+r.imported));load()})}
 function addManual(){api("POST","channels",{name:$("#mn").value,url:$("#mu").value,type:$("#mt").value,category_id:+$("#mc").value||null,series:$("#msn").value,season:$("#mse").value,episode:$("#mep").value}).then(done)}
