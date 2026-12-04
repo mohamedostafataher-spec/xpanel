@@ -260,14 +260,19 @@ async function detect(url) {
 }
 async function runImport(db, src) {
   const d = await detect(src.url);
+  { const nz = x => String(x || '').replace(/\s+/g, ' ').trim().toLowerCase(); // فلاتر اختيارية على القايمة
+    if (src.only) { try { const rx = new RegExp(src.only, 'i'); d.items = (d.items || []).filter(it => rx.test(it.name || '')); } catch (e) {} }
+    if (src.groups && src.groups.length) { const g = new Set(src.groups.map(nz)); d.items = (d.items || []).filter(it => g.has(nz(it.group))); }
+    if (src.skipGroups && src.skipGroups.length) { const g = new Set(src.skipGroups.map(nz)); d.items = (d.items || []).filter(it => !g.has(nz(it.group))); } }
   const old = db.channels.filter(c => c.src === src.id);
   if (!d.items.length) { src.last = Math.floor(Date.now() / 1000); src.error = d.note || 'مفيش حاجة'; return d; }
   db.channels = db.channels.filter(c => c.src !== src.id);
   const existing = new Set(db.channels.map(c => c.url));
   let n = 0;
-  for (const it of d.items.slice(0, Math.min(src.limit || 500, 1000))) { if (existing.has(it.url)) continue;
+  for (const it of d.items.slice(0, Math.min(src.limit || 2000, 2000))) { if (existing.has(it.url)) continue;
     const t = it.type || src.type || 'live';
-    const cid = src.category_id || ensureCat(db, classify(it, t), t);
+    const gname = String(it.group || '').trim(); // لو القايمة نفسها بتستخدم "CC || NAME" نستخدمها زي ما هي
+    const cid = src.category_id || ensureCat(db, /^[A-Z]{2,3}\s*\|\|/.test(gname) ? gname : classify(it, t), t);
     db.channels.push({ id: db.nextId++, name: it.name, url: it.url, logo: it.logo || '', category_id: cid, epg_id: '', enabled: true, type: t, src: src.id }); n++; }
   src.last = Math.floor(Date.now() / 1000); src.count = n; src.error = ''; return d;
 }
@@ -457,7 +462,7 @@ async function handler(req, res) {
       if (kind === 'import' && req.method === 'POST') {
         if (rem) return send(res, 400, { error: 'managed by shared list' });
         if (!okUrl(body.url)) return send(res, 400, { error: 'ضع رابط http/https' });
-        db.sources = db.sources || []; const src = { id: db.nextId++, url: body.url, category_id: body.category_id || null, type: body.type || '', last: 0 };
+        db.sources = db.sources || []; const src = { id: db.nextId++, url: body.url, category_id: body.category_id || null, type: body.type || '', only: body.only || '', groups: body.groups || null, skipGroups: body.skipGroups || null, last: 0 };
         let d; try { d = await runImport(db, src); } catch (e) { d = { items: [], note: String(e) }; src.error = d.note; }
         if (d.items.length) { db.sources.push(src); await save(db); }
         return send(res, 200, { imported: src.count || 0, found: d.items.length, note: d.note || '', source: d.items.length ? src.id : null });
