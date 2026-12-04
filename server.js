@@ -277,6 +277,66 @@ async function runImport(db, src) {
   src.last = Math.floor(Date.now() / 1000); src.count = n; src.error = ''; return d;
 }
 
+// ---------- nightly health check + auto-heal ----------
+const HEAL_SLICE = 80, HEAL_CONC = 6;
+const UA_PLAYER = 'VLC/3.0.20 LibVLC/3.0.20';
+async function probe(u) {
+  try {
+    const r = await fetch(u, { headers: { 'User-Agent': UA_PLAYER, Range: 'bytes=0-65535' }, redirect: 'follow', signal: AbortSignal.timeout(6000) });
+    if (r.status === 401 || r.status === 403) return 'auth';
+    if (r.status === 503 || r.status === 429) return 'throttle';
+    if (r.status >= 400) return 'dead';
+    const ct = String(r.headers.get('content-type') || '').toLowerCase();
+    let b = new Uint8Array(0);
+    try { const rd = r.body.getReader(); const x = await rd.read(); b = x.value || b; rd.cancel().catch(() => {}); } catch (e) {}
+    if (b[0] === 0x47) return 'ok';                                  // MPEG-TS sync byte
+    const head = new TextDecoder().decode(b.subarray(0, 200));
+    if (head.indexOf('#EXT') >= 0) return 'ok';
+    if (ct.startsWith('video/') || ct === 'application/octet-stream') return 'ok';
+    return 'dead';
+  } catch (e) { return 'dead'; }
+}
+const normName = s => String(s || '').toLowerCase().replace(/\[[^\]]*\]/g, ' ').replace(/\([^)]*\)/g, ' ')
+  .replace(/\b(fhd|uhd|hd|sd|4k|8k|h265|hevc|720p|1080p)\b/g, ' ').replace(/[|•·]+/g, ' ').replace(/[^\p{L}\p{N} ]+/gu, ' ').replace(/\s+/g, ' ').trim();
+let IPTV_IDX = null, IPTV_AT = 0;
+async function iptvIndex() { // iptv-org streams, refreshed at most once a day per warm instance
+  if (IPTV_IDX && Date.now() - IPTV_AT < 86400000) return IPTV_IDX;
+  const r = await fetch('https://iptv-org.github.io/api/streams.json', { signal: AbortSignal.timeout(20000) });
+  const j = await r.json(); const m = new Map();
+  for (const x of j) { const k = normName(x.title); if (!k || !x.url) continue; if (!m.has(k)) m.set(k, []); m.get(k).push(x.url); }
+  IPTV_IDX = m; IPTV_AT = Date.now(); return m;
+}
+async function findReplacement(c) {
+  try { const m = await iptvIndex(); const k = normName(c.name); if (!k) return '';
+    for (const cand of (m.get(k) || []).slice(0, 4)) { if (cand === c.url) continue; if (await probe(cand) === 'ok') return cand; }
+  } catch (e) {}
+  return '';
+}
+async function healSlice(db) {
+  db.heal = db.heal || { cursor: 0, run: null, last: null };
+  const all = db.channels || [];
+  if (!db.heal.run) db.heal.run = { at: Date.now(), checked: 0, healthy: 0, dead: 0, swapped: 0, nofree: 0, auth: 0, throttle: 0 };
+  const start = db.heal.cursor || 0; const slice = all.slice(start, start + HEAL_SLICE);
+  const res = []; let i = 0;
+  await Promise.all(Array.from({ length: HEAL_CONC }, async () => { while (i < slice.length) { const c = slice[i++]; res.push([c, await probe(c.url)]); } }));
+  const now = Math.floor(Date.now() / 1000);
+  for (const [c, st] of res) {
+    c.hx = now; db.heal.run.checked++;
+    if (st === 'ok') { c.hs = 'ok'; c.h = 0; db.heal.run.healthy++; continue; }
+    if (st === 'throttle') { c.hs = 'throttle'; db.heal.run.throttle++; continue; }
+    if (st === 'auth') { c.hs = 'auth'; c.h = (c.h || 0) + 1; db.heal.run.auth++; continue; }
+    c.h = (c.h || 0) + 1;
+    if (PAID_RX.test(c.name || '')) { c.hs = 'nofree'; db.heal.run.nofree++; continue; }   // قناة مدفوعة: مفيش بديل مجاني ومش بنلمسها
+    const alt = await findReplacement(c);
+    if (alt) { c.old = c.old || c.url; c.url = alt; c.hs = 'swapped'; c.sw = (c.sw || 0) + 1; db.heal.run.swapped++; }
+    else { c.hs = 'dead'; db.heal.run.dead++; }
+  }
+  db.heal.cursor = start + slice.length;
+  const done = db.heal.cursor >= all.length;
+  if (done) { db.heal.last = db.heal.run; db.heal.run = null; db.heal.cursor = 0; }
+  return { done, cursor: db.heal.cursor, total: all.length, ...(done ? db.heal.last : db.heal.run) };
+}
+
 function findLine(db, u, p) { return db.lines.find(l => l.username === u && l.password === p); }
 function sessKey(req) { const ip = String(req.headers['x-forwarded-for'] || (req.socket && req.socket.remoteAddress) || '').split(',')[0].trim(); return crypto.createHash('sha1').update(ip + '|' + (req.headers['user-agent'] || '')).digest('hex').slice(0, 10); }
 // قفل ضد مشاركة الحساب: جلسة واحدة في نفس الوقت لكل خط
@@ -403,7 +463,11 @@ async function handler(req, res) {
     }
     const db = await load();
     const rem = await syncRemote(); if (rem) { db.categories = rem.categories; db.channels = rem.channels; }
-    if (path === '/cron') { const now = Math.floor(Date.now() / 1000); let n = 0; for (const src of db.sources || []) if (now - (src.last || 0) > 6 * 3600) { try { await runImport(db, src); n++; } catch (e) { src.error = String(e); } } if (n) await save(db); return send(res, 200, { refreshed: n }); }
+    if (path === '/cron') { const now = Math.floor(Date.now() / 1000); let n = 0; for (const src of db.sources || []) if (now - (src.last || 0) > 6 * 3600) { try { await runImport(db, src); n++; } catch (e) { src.error = String(e); } }
+      let heal = null; try { heal = await healSlice(db); } catch (e) { heal = { error: String(e) }; }
+      await save(db);
+      if (heal && heal.done === false) { try { fetch(origin(req) + '/cron?heal=1', { headers: { 'x-heal': '1' } }).catch(() => {}); await new Promise(r => setTimeout(r, 400)); } catch (e) {} }
+      return send(res, 200, { refreshed: n, heal }); }
     // ---- Xtream player API ----
     if (path === '/player_api.php' || path === '/get.php' || path === '/panel_api.php') {
       const l = findLine(db, q.get('username'), q.get('password'));
@@ -469,6 +533,7 @@ async function handler(req, res) {
       }
       if (kind === 'sources' && req.method === 'POST' && id) { const src = (db.sources || []).find(x => String(x.id) === id); if (!src) return send(res, 404, { error: 'not found' }); const d = await runImport(db, src); await save(db); return send(res, 200, { imported: src.count || 0, note: d.note || '' }); }
       if (kind === 'sources' && req.method === 'DELETE') { const src = (db.sources || []).find(x => String(x.id) === id); db.sources = (db.sources || []).filter(x => String(x.id) !== id); db.channels = db.channels.filter(c => String(c.src) !== id); await save(db); return send(res, 200, { ok: true }); }
+      if (kind === 'heal') { if (req.method === 'GET') return send(res, 200, db.heal || {}); const r3 = await healSlice(db); await save(db); return send(res, 200, r3); }
       if (kind === 'wipe' && req.method === 'POST') { db.channels = []; db.sources = []; db.categories = []; await save(db); return send(res, 200, { ok: true }); }
       if (kind === 'bulk-delete' && req.method === 'POST') { const ids = new Set((body.ids || []).map(String)); if (body.kind === 'sources') { db.sources = (db.sources || []).filter(x => !ids.has(String(x.id))); db.channels = db.channels.filter(c => !ids.has(String(c.src))); } else { const cc = { categories: db.categories, channels: db.channels, lines: db.lines }[body.kind]; if (!cc) return send(res, 400, { error: 'unknown' }); for (let i = cc.length - 1; i >= 0; i--) if (ids.has(String(cc[i].id))) cc.splice(i, 1); } await save(db); return send(res, 200, { ok: true }); }
       const coll = { categories: db.categories, channels: db.channels, lines: db.lines }[kind];
@@ -571,8 +636,11 @@ h+="<h2>المصادر المستوردة</h2>"+((DB.sources||[]).length?'<div c
 h+="<h2>إضافة يدوية (فيلم / حلقة مسلسل)</h2><div class=\\"card\\"><input id=\\"mn\\" placeholder=\\"الاسم\\"><input id=\\"mu\\" placeholder=\\"رابط mp4 / m3u8 رسمي\\" style=\\"direction:ltr\\"><select id=\\"mt\\" onchange=\\"document.getElementById(\\'ms\\').style.display=this.value==\\'series\\'?\\'block\\':\\'none\\'\\"><option value=\\"movie\\">فيلم</option><option value=\\"series\\">حلقة مسلسل</option><option value=\\"live\\">بث مباشر</option></select><select id=\\"mc\\">"+opts("")+"</select>"
 +"<div id=\\"ms\\" style=\\"display:none\\"><input id=\\"msn\\" placeholder=\\"اسم المسلسل\\"><input id=\\"mse\\" type=\\"number\\" placeholder=\\"رقم الموسم\\"><input id=\\"mep\\" type=\\"number\\" placeholder=\\"رقم الحلقة\\"></div><button onclick=\\"addManual()\\">إضافة</button></div>";
 h+="<h2>قسم جديد</h2><div class=\\"card\\"><input id=\\"xn\\" placeholder=\\"اسم القسم (مع إيموجي)\\"><select id=\\"xt\\"><option value=\\"live\\">بث مباشر</option><option value=\\"movie\\">أفلام</option><option value=\\"series\\">مسلسلات</option></select><button onclick=\\"addCat2()\\">إضافة قسم</button></div>";
+h+="<h2>فحص القنوات (تلقائي كل ليلة)</h2><div class=\\"card\\"><div id=\\"hl\\">"+healText()+"</div><div class=\\"row\\"><button class=\\"g\\" onclick=\\"healNow()\\">افحص دفعة دلوقتي</button></div><div id=\\"hm\\" style=\\"color:#94a3b8;font-size:13px\\"></div></div>";
 document.getElementById("app").insertAdjacentHTML("beforeend",h)}
 function pickImp(i){var u=['https://iptv-org.github.io/iptv/countries/eg.m3u','https://iptv-org.github.io/iptv/languages/ara.m3u'][i];document.getElementById('iu').value=u}
+function healText(){var x=(DB.heal&&DB.heal.last)||null;if(!x)return 'لسه مفيش فحص كامل للقنوات';var d=new Date(x.at);return 'آخر فحص: '+d.toLocaleString('en-GB')+'<br>اتفحص '+x.checked+' - شغال '+x.healthy+' - اتغير '+x.swapped+' - واقف '+x.dead+' - مفيش بديل مجاني '+x.nofree+' - مرفوض من المصدر '+x.auth}
+function healNow(){var m=document.getElementById('hm');m.textContent='بيفحص... ممكن ياخد نص دقيقة';api('POST','heal').then(function(r){if(r.error){m.textContent=r.error;return}m.textContent='اتفحص '+(r.checked||0)+' - شغال '+(r.healthy||0)+' - اتغير '+(r.swapped||0)+' - واقف '+(r.dead||0)+(r.done?' (خلصت الليلة)':' (فاضل باقي القنوات)');load()})}
 function doImport(){var m=document.getElementById("im");m.textContent="بيستورد... (ممكن ياخد دقيقة)";api("POST","import",{url:$("#iu").value,category_id:+$("#ic").value||null,type:$("#it").value}).then(function(r){if(r.error){m.textContent=r.error;return}if(!r.found){m.textContent=r.note||"مفيش حاجة تتستورد";return}load()})}
 function refSrc(id){api("POST","sources/"+id).then(function(r){alert(r.note||("تم: "+r.imported));load()})}
 function addManual(){api("POST","channels",{name:$("#mn").value,url:$("#mu").value,type:$("#mt").value,category_id:+$("#mc").value||null,series:$("#msn").value,season:$("#mse").value,episode:$("#mep").value}).then(done)}
